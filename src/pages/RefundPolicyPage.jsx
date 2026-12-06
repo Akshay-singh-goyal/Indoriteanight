@@ -142,7 +142,7 @@ export default function RefundPolicyPage({ onBack }) {
                 kitchen/store ki taraf se confirm ya deliver nahi ho pata, toh full refund diya
                 jayega.
                 <br />• <strong>Missing / spilled / wrong item:</strong> Delivery ke{' '}
-                <strong>30 minutes</strong> ke andar clear photo ya unboxing/handover video proof ke
+                <strong>15 minutes</strong> ke andar clear photo ya unboxing/handover video proof ke
                 saath report karne par verify karke refund ya replacement diya jayega.
               </Typography>
             </Box>
@@ -165,7 +165,7 @@ export default function RefundPolicyPage({ onBack }) {
                 kisi bhi damage/loss ki poori <strong>zimmedari aapki rahegi</strong>—uske baad
                 kisi bhi tarah ka refund nahi milega. Kripya handover ke waqt hi order check kar
                 lein.
-                <br />• <strong>Late reporting / subjective taste:</strong> Delivery ke 30 minutes
+                <br />• <strong>Late reporting / subjective taste:</strong> Delivery ke 15 minutes
                 baad aane wali complaints ya sirf personal taste preference par refund apply nahi
                 hoga.
               </Typography>
