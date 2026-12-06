@@ -1498,55 +1498,61 @@ export default function CustomerStorefront() {
       </Dialog>
 
       {/* Cart Drawer */}
-      <Drawer anchor="right" open={cartOpen} onClose={() => setCartOpen(false)}>
-        <Box
-          sx={{
-            width: { xs: '100vw', sm: 390 },
-            p: 2.25,
-            height: '100%',
+     {/* Cart Drawer */}
+      <Drawer
+        anchor="right"
+        open={cartOpen}
+        onClose={() => setCartOpen(false)}
+        PaperProps={{
+          sx: {
+            width: { xs: '100%', sm: 400 },
+            bgcolor: CHAI_THEME.surfaceWarm,
             display: 'flex',
             flexDirection: 'column',
-            bgcolor: CHAI_THEME.bgCanvas,
+            height: '100%',
+          },
+        }}
+      >
+        <Box
+          sx={{
+            p: 2,
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            minHeight: 0,
+            overflow: 'hidden',
           }}
         >
-          <Stack direction="row" justifyContent="space-between" alignItems="center">
+          {/* Drawer Header */}
+          <Stack
+            direction="row"
+            justifyContent="space-between"
+            alignItems="center"
+            sx={{ pb: 1.5, mb: 1.5, borderBottom: `1px solid ${CHAI_THEME.border}`, flexShrink: 0 }}
+          >
             <Typography variant="h6" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
-              Your Chai & Snack Cart
+              Your Chai Cart ({cart.reduce((sum, i) => sum + Number(i.qty || 1), 0)})
             </Typography>
-            <IconButton onClick={() => setCartOpen(false)}>
-              <Close />
-            </IconButton>
+            <Button
+              size="small"
+              onClick={() => setCartOpen(false)}
+              sx={{ color: CHAI_THEME.inkMuted, fontWeight: 700 }}
+            >
+              Close
+            </Button>
           </Stack>
-          <Divider sx={{ my: 1.5, borderColor: CHAI_THEME.border }} />
 
-{/* ===============================bg image====================================== */}
-
-<Box
-  sx={{
-    minHeight: '100vh',
-    position: 'relative',
-    backgroundColor: '#FDF8F2',
-    backgroundImage: `
-      linear-gradient(rgba(253, 248, 242, 0.88), rgba(253, 248, 242, 0.92)),
-      url('/images/kulhad-bg.png')
-    `,
-    backgroundSize: 'cover',
-    backgroundPosition: 'center',
-    backgroundAttachment: 'fixed',
-  }}
->
-  {/* Aapka poora CustomerStorefront content */}
-</Box> 
-          <Box sx={{ flex: 1, overflowY: 'auto' }}>
+          {/* Scrollable Cart Items List */}
+          <Box sx={{ flex: 1, minHeight: 0, overflowY: 'auto', pr: 0.5 }}>
             {cart.length === 0 ? (
               <Typography variant="body2" sx={{ py: 5, textAlign: 'center', color: CHAI_THEME.inkMuted }}>
                 Aapka cart abhi khali hai. Menu se kuch add karein!
               </Typography>
             ) : (
               <Stack spacing={1.5}>
-                {cart.map((item) => (
+                {cart.map((item, idx) => (
                   <Paper
-                    key={item.lineKey}
+                    key={item.lineKey || item._id || item.id || `${item.name}-${idx}`}
                     elevation={0}
                     sx={{
                       p: 1.5,
@@ -1571,9 +1577,10 @@ export default function CustomerStorefront() {
                           </Typography>
                         )}
                         <Typography variant="body2" fontWeight={700} sx={{ mt: 0.5, color: CHAI_THEME.primary }}>
-                          ₹{Number(item.unitPrice || 0) * Number(item.qty || 1)}
+                          ₹{Number(item.unitPrice ?? item.price ?? 0) * Number(item.qty || 1)}
                         </Typography>
                       </Box>
+
                       <Stack
                         direction="row"
                         alignItems="center"
@@ -1583,15 +1590,16 @@ export default function CustomerStorefront() {
                           borderRadius: 2,
                           border: `1px solid ${CHAI_THEME.border}`,
                           px: 0.5,
+                          flexShrink: 0,
                         }}
                       >
-                        <IconButton size="small" onClick={() => updateCartQty(item.lineKey, -1)}>
+                        <IconButton size="small" onClick={() => updateCartQty(item.lineKey ?? item._id ?? item.id, -1)}>
                           <Remove fontSize="small" />
                         </IconButton>
                         <Typography variant="body2" fontWeight={800} sx={{ px: 0.5 }}>
                           {item.qty}
                         </Typography>
-                        <IconButton size="small" onClick={() => updateCartQty(item.lineKey, 1)}>
+                        <IconButton size="small" onClick={() => updateCartQty(item.lineKey ?? item._id ?? item.id, 1)}>
                           <Add fontSize="small" />
                         </IconButton>
                       </Stack>
@@ -1602,6 +1610,7 @@ export default function CustomerStorefront() {
             )}
           </Box>
 
+          {/* Bottom Summary + Min ₹120 Alert */}
           {cart.length > 0 && (
             <Box
               sx={{
@@ -1611,8 +1620,25 @@ export default function CustomerStorefront() {
                 bgcolor: CHAI_THEME.surface,
                 p: 1.75,
                 borderRadius: 3,
+                flexShrink: 0,
               }}
             >
+            {isBelowMinOrder && (
+                <Paper
+                  elevation={0}
+                  sx={{
+                    p: 1.25,
+                    borderRadius: 2,
+                    bgcolor: '#FEF2F2',
+                    border: '1px solid #FCA5A5',
+                  }}
+                >
+                  <Typography variant="caption" fontWeight={800} sx={{ color: '#B91C1C' }}>
+                    ₹{MIN_ORDER_AMOUNT} se kam ka order accept nahi hota. ₹{amountShortForMinOrder} aur add karein.
+                  </Typography>
+                </Paper>
+              )}
+
               <Typography variant="caption" fontWeight={800} sx={{ color: CHAI_THEME.inkMuted }}>
                 Delivery Partner Tip
               </Typography>
@@ -1645,7 +1671,9 @@ export default function CustomerStorefront() {
               <Button
                 fullWidth
                 variant="contained"
+                disabled={isBelowMinOrder}
                 onClick={() => {
+                  if (isBelowMinOrder) return;
                   setCartOpen(false);
                   setCheckoutOpen(true);
                 }}
@@ -1657,7 +1685,9 @@ export default function CustomerStorefront() {
                   '&:hover': { bgcolor: CHAI_THEME.primaryHover },
                 }}
               >
-                Proceed to Checkout
+                {isBelowMinOrder
+                  ? `Add ₹${amountShortForMinOrder} more (Min ₹${MIN_ORDER_AMOUNT})`
+                  : 'Proceed to Checkout'}
               </Button>
             </Box>
           )}
