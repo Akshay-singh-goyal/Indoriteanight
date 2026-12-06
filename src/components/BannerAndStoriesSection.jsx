@@ -39,12 +39,18 @@ import {
   Coffee,
   Type,
   Image as ImageIcon,
+  Video,
   ExternalLink,
 } from 'lucide-react';
 import { http } from '../services/api';
 
 const STORY_DURATION_MS = 30000;
+const MAX_VIDEO_SECONDS = 30;
 const SEEN_STORIES_KEY = 'tapri_seen_story_ids_v1';
+const LIKED_STORIES_KEY = 'tapri_liked_story_ids_v1';
+const OWNER_STORIES_KEY = 'tapri_owned_story_ids_v1';
+const USER_PHONE_KEY = 'tapri_user_phone_v1';
+const VIEWER_ID_KEY = 'tapri_viewer_id_v1';
 const MAX_DURATION_MINUTES = 48 * 60; // 2880 minutes = 48 hours
 
 const DURATION_OPTIONS = [
@@ -114,9 +120,91 @@ const CHAI_UI = {
   storyRing: 'linear-gradient(135deg, #FBBF24 0%, #D97706 48%, #9A3412 100%)',
 };
 
-const INITIAL_STORY_FORM = {
+const normalizePhone = (phone = '') => String(phone).replace(/\D/g, '').slice(-10);
+
+function getSavedPhone() {
+  try {
+    return localStorage.getItem(USER_PHONE_KEY) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function saveUserPhone(phone) {
+  const digits = normalizePhone(phone);
+  if (!digits) return;
+  try {
+    localStorage.setItem(USER_PHONE_KEY, digits);
+  } catch (_) {}
+}
+
+function getViewerKey() {
+  const digits = normalizePhone(getSavedPhone());
+  if (digits.length === 10) return `phone_${digits}`;
+  try {
+    let vid = localStorage.getItem(VIEWER_ID_KEY);
+    if (!vid) {
+      vid = `v_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      localStorage.setItem(VIEWER_ID_KEY, vid);
+    }
+    return vid;
+  } catch (_) {
+    return '';
+  }
+}
+
+function getIdList(storageKey) {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveSeenStoryId(id) {
+  if (!id) return [];
+  const strId = String(id);
+  const current = getIdList(SEEN_STORIES_KEY).filter((item) => item !== strId);
+  current.push(strId);
+  try {
+    localStorage.setItem(SEEN_STORIES_KEY, JSON.stringify(current));
+  } catch (_) {}
+  return current;
+}
+
+function addIdToList(storageKey, id) {
+  if (!id) return [];
+  const strId = String(id);
+  const current = getIdList(storageKey);
+  if (!current.includes(strId)) current.push(strId);
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(current));
+  } catch (_) {}
+  return current;
+}
+
+function validateVideoUnder30Sec(file) {
+  return new Promise((resolve, reject) => {
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.onloadedmetadata = () => {
+      window.URL.revokeObjectURL(video.src);
+      if (Number(video.duration) > MAX_VIDEO_SECONDS) {
+        reject(new Error(`Video sirf ${MAX_VIDEO_SECONDS} seconds tak allowed hai.`));
+      } else {
+        resolve(Number(video.duration || 0));
+      }
+    };
+    video.onerror = () => reject(new Error('Video duration read nahi ho paayi.'));
+    video.src = URL.createObjectURL(file);
+  });
+}
+
+const getInitialStoryForm = () => ({
   userName: '',
-  userPhone: '',
+  userPhone: getSavedPhone(),
   dishName: '',
   rating: 5,
   mediaType: 'image',
@@ -126,40 +214,21 @@ const INITIAL_STORY_FORM = {
   durationMinutes: 1440,
   musicTrackId: '',
   music: { title: '', artist: '', audioUrl: '' },
-};
-
-function getSeenStoryIds() {
-  try {
-    const raw = localStorage.getItem(SEEN_STORIES_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (_) {
-    return [];
-  }
-}
-
-function saveSeenStoryId(id) {
-  if (!id) return [];
-  const current = getSeenStoryIds();
-  const filtered = current.filter((item) => item !== id);
-  filtered.push(id); // Most recently seen goes to the end
-  try {
-    localStorage.setItem(SEEN_STORIES_KEY, JSON.stringify(filtered));
-  } catch (_) {}
-  return filtered;
-}
+});
 
 export default function BannerAndStoriesSection({ onNavigateLink }) {
   const [banners, setBanners] = useState([]);
   const [activeSlide, setActiveSlide] = useState(0);
 
   const [stories, setStories] = useState([]);
-  const [seenIds, setSeenIds] = useState(() => getSeenStoryIds());
+  const [seenIds, setSeenIds] = useState(() => getIdList(SEEN_STORIES_KEY));
+  const [likedIds, setLikedIds] = useState(() => getIdList(LIKED_STORIES_KEY));
+  const [ownedIds, setOwnedIds] = useState(() => getIdList(OWNER_STORIES_KEY));
 
   // Create / Edit modal state
   const [storyModalOpen, setStoryModalOpen] = useState(false);
   const [editingStoryId, setEditingStoryId] = useState(null);
-  const [storyForm, setStoryForm] = useState(INITIAL_STORY_FORM);
+  const [storyForm, setStoryForm] = useState(getInitialStoryForm);
 
   // Viewer state
   const [viewingStory, setViewingStory] = useState(null);
@@ -168,25 +237,40 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
   const [menuAnchorEl, setMenuAnchorEl] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
-  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState('');
 
   const audioRef = useRef(null);
   const [isMuted, setIsMuted] = useState(false);
 
-  // Unseen first, seen stories pushed to the end
+  const seenSet = useMemo(() => new Set(seenIds), [seenIds]);
+  const likedSet = useMemo(() => new Set(likedIds), [likedIds]);
+  const ownedSet = useMemo(() => new Set(ownedIds), [ownedIds]);
+
+  const canManageStory = useCallback(
+    (story) => {
+      if (!story) return false;
+      const idStr = String(story._id);
+      if (ownedSet.has(idStr)) return true;
+      const myPhone = normalizePhone(getSavedPhone());
+      const storyPhone = normalizePhone(story.userPhone || '');
+      return Boolean(myPhone && storyPhone && myPhone === storyPhone);
+    },
+    [ownedSet]
+  );
+
+  // Unseen first, seen stories at the end
   const orderedStories = useMemo(() => {
-    const seenSet = new Set(seenIds);
-    const unseen = stories.filter((s) => !seenSet.has(s._id));
+    const unseen = stories.filter((s) => !seenSet.has(String(s._id)));
     const seen = stories
-      .filter((s) => seenSet.has(s._id))
-      .sort((a, b) => seenIds.indexOf(a._id) - seenIds.indexOf(b._id));
+      .filter((s) => seenSet.has(String(s._id)))
+      .sort((a, b) => seenIds.indexOf(String(a._id)) - seenIds.indexOf(String(b._id)));
     return [...unseen, ...seen];
-  }, [stories, seenIds]);
+  }, [stories, seenSet, seenIds]);
 
   const activeStoryIndex = useMemo(() => {
     if (!viewingStory) return -1;
-    return orderedStories.findIndex((s) => s._id === viewingStory._id);
+    return orderedStories.findIndex((s) => String(s._id) === String(viewingStory._id));
   }, [orderedStories, viewingStory]);
 
   const closeStoryViewer = useCallback(() => {
@@ -227,7 +311,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     }
   }, [activeStoryIndex, orderedStories, handleOpenStory]);
 
-  // Music playback synced with open story
+  // Sync audio with open story
   useEffect(() => {
     const el = audioRef.current;
     if (!viewingStory?.music?.audioUrl || !el) return;
@@ -247,7 +331,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     };
   }, [viewingStory, isMuted, isPaused]);
 
-  // 30-second auto-close / next-story timer + smooth progress bar
+  // Auto-advance / close timer
   useEffect(() => {
     if (!viewingStory) {
       setStoryProgress(0);
@@ -303,12 +387,13 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
 
   const openCreateModal = () => {
     setEditingStoryId(null);
-    setStoryForm(INITIAL_STORY_FORM);
+    setStoryForm(getInitialStoryForm());
     setFeedbackMsg('');
     setStoryModalOpen(true);
   };
 
   const openEditModal = (story) => {
+    if (!canManageStory(story)) return;
     setMenuAnchorEl(null);
     const matchedPreset = MUSIC_PRESETS.find(
       (m) =>
@@ -329,7 +414,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     setEditingStoryId(story._id);
     setStoryForm({
       userName: story.userName || '',
-      userPhone: story.userPhone || '',
+      userPhone: story.userPhone || getSavedPhone(),
       dishName: story.dishName || '',
       rating: story.rating || 5,
       mediaType: story.mediaType || 'image',
@@ -362,42 +447,61 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     }));
   };
 
-  const handlePhoneImageChange = async (e) => {
+  const handlePhoneMediaChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
-      setFeedbackMsg('Please select a valid photo from your phone.');
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      setFeedbackMsg('Photo size must be under 5 MB.');
+    const isImage = file.type.startsWith('image/');
+    const isVideo = file.type.startsWith('video/');
+
+    if (!isImage && !isVideo) {
+      setFeedbackMsg('Please select a photo or a short video (max 30s).');
       return;
     }
 
-    setUploadingPhoto(true);
+    if (isImage && file.size > 5 * 1024 * 1024) {
+      setFeedbackMsg('Photo size 5 MB se kam rakhein.');
+      return;
+    }
+
+    if (isVideo) {
+      if (file.size > 15 * 1024 * 1024) {
+        setFeedbackMsg('Video size 15 MB se kam aur duration max 30s rakhein.');
+        return;
+      }
+      try {
+        await validateVideoUnder30Sec(file);
+      } catch (vidErr) {
+        setFeedbackMsg(vidErr.message || 'Video 30 seconds se zyada nahi honi chahiye.');
+        e.target.value = '';
+        return;
+      }
+    }
+
+    setUploadingMedia(true);
     setFeedbackMsg('');
     try {
       const formData = new FormData();
       formData.append('image', file);
 
-      const res = await http.post('/upload/story-image', formData, {
+      const res = await http.post('/upload/story-media', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
 
-      if (res?.success && res.imageUrl) {
+      const uploadedUrl = res?.imageUrl || res?.mediaUrl;
+      if (res?.success && uploadedUrl) {
         setStoryForm((prev) => ({
           ...prev,
-          mediaType: 'image',
-          mediaUrl: res.imageUrl,
+          mediaType: isVideo ? 'video' : 'image',
+          mediaUrl: uploadedUrl,
         }));
       } else {
-        throw new Error(res?.message || 'Photo upload failed.');
+        throw new Error(res?.message || 'Media upload failed.');
       }
     } catch (err) {
-      setFeedbackMsg(err?.message || 'Could not upload photo from phone.');
+      setFeedbackMsg(err?.message || 'Could not upload media from phone.');
     } finally {
-      setUploadingPhoto(false);
+      setUploadingMedia(false);
       e.target.value = '';
     }
   };
@@ -408,10 +512,16 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
       setFeedbackMsg('Kripya apna naam aur story caption/review likhein.');
       return;
     }
-    if (storyForm.mediaType === 'image' && !storyForm.mediaUrl.trim()) {
-      setFeedbackMsg('Please select a photo from your phone or switch to Text Card.');
+    if (
+      (storyForm.mediaType === 'image' || storyForm.mediaType === 'video') &&
+      !storyForm.mediaUrl.trim()
+    ) {
+      setFeedbackMsg('Please upload a photo or <=30s video, or switch to Text Card.');
       return;
     }
+
+    const cleanPhone = normalizePhone(storyForm.userPhone || getSavedPhone());
+    if (cleanPhone) saveUserPhone(cleanPhone);
 
     const mins = Math.min(
       MAX_DURATION_MINUTES,
@@ -420,6 +530,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
 
     const payload = {
       ...storyForm,
+      userPhone: cleanPhone,
       durationMinutes: mins,
     };
 
@@ -427,18 +538,24 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     setFeedbackMsg('');
     try {
       if (editingStoryId) {
-        const res = await http.patch(`/stories/feedback/${editingStoryId}`, payload);
+        const res = await http.patch(`/stories/feedback/${editingStoryId}`, payload, {
+          headers: cleanPhone ? { 'x-user-phone': cleanPhone } : {},
+        });
         if (res?.success) {
           setStoryModalOpen(false);
           setEditingStoryId(null);
-          setStoryForm(INITIAL_STORY_FORM);
+          setStoryForm(getInitialStoryForm());
           await loadData();
         }
       } else {
         const res = await http.post('/stories/feedback', payload);
         if (res?.success) {
+          const createdId = res.story?._id;
+          if (createdId) {
+            setOwnedIds(addIdToList(OWNER_STORIES_KEY, createdId));
+          }
           setStoryModalOpen(false);
-          setStoryForm(INITIAL_STORY_FORM);
+          setStoryForm(getInitialStoryForm());
           await loadData();
         }
       }
@@ -449,23 +566,59 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     }
   };
 
-  const handleDeleteStory = async (storyId) => {
+  const handleDeleteStory = async (story) => {
+    const storyId = typeof story === 'string' ? story : story?._id;
+    if (!storyId) return;
     setMenuAnchorEl(null);
+    const cleanPhone = normalizePhone(getSavedPhone());
+
     try {
-      const res = await http.delete(`/stories/feedback/${storyId}`);
+      const res = await http.delete(`/stories/feedback/${storyId}`, {
+        data: cleanPhone ? { userPhone: cleanPhone } : {},
+        headers: cleanPhone ? { 'x-user-phone': cleanPhone } : {},
+      });
       if (res?.success) {
-        setStories((prev) => prev.filter((s) => s._id !== storyId));
-        if (viewingStory?._id === storyId) closeStoryViewer();
+        setStories((prev) => prev.filter((s) => String(s._id) !== String(storyId)));
+        if (viewingStory && String(viewingStory._id) === String(storyId)) {
+          closeStoryViewer();
+        }
       }
     } catch (_) {}
   };
 
+  // Instagram-style: 1 like per user per story
   const handleLikeStory = async (storyId) => {
+    const idStr = String(storyId);
+    if (likedSet.has(idStr)) return; // Already liked this story once
+
+    const nextLiked = addIdToList(LIKED_STORIES_KEY, idStr);
+    setLikedIds(nextLiked);
+
+    // Optimistic increment
+    setStories((prev) =>
+      prev.map((s) =>
+        String(s._id) === idStr
+          ? { ...s, likesCount: Number(s.likesCount || 0) + 1 }
+          : s
+      )
+    );
+    setViewingStory((prev) =>
+      prev && String(prev._id) === idStr
+        ? { ...prev, likesCount: Number(prev.likesCount || 0) + 1 }
+        : prev
+    );
+
     try {
-      const res = await http.post(`/stories/feedback/${storyId}/like`);
+      const res = await http.post(`/stories/feedback/${idStr}/like`, {
+        viewerKey: getViewerKey(),
+      });
       if (res?.success && res.story) {
-        setStories((prev) => prev.map((s) => (s._id === storyId ? res.story : s)));
-        setViewingStory((prev) => (prev?._id === storyId ? res.story : prev));
+        setStories((prev) =>
+          prev.map((s) => (String(s._id) === idStr ? res.story : s))
+        );
+        setViewingStory((prev) =>
+          prev && String(prev._id) === idStr ? res.story : prev
+        );
       }
     } catch (_) {}
   };
@@ -476,12 +629,12 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     ? (isMobile && currentBanner.mobileImageUrl) || currentBanner.imageUrl
     : '';
 
-  const seenSet = new Set(seenIds);
-  const unseenCount = stories.filter((s) => !seenSet.has(s._id)).length;
+  const unseenCount = stories.filter((s) => !seenSet.has(String(s._id))).length;
+  const viewerIsOwner = viewingStory ? canManageStory(viewingStory) : false;
+  const viewerHasLiked = viewingStory ? likedSet.has(String(viewingStory._id)) : false;
 
   return (
     <Box sx={{ mb: 2.5 }}>
-      {/* Hidden Audio Element for Story Soundtracks */}
       <audio ref={audioRef} preload="none" />
 
       {/* Instagram-Style Chai Tapri Stories Tray */}
@@ -537,7 +690,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 )}
               </Stack>
               <Typography variant="caption" sx={{ color: CHAI_UI.inkMuted }}>
-                Kulhad moments, reviews &amp; tapri updates
+                Photo, 30s reel &amp; kulhad reviews
               </Typography>
             </Box>
           </Stack>
@@ -641,7 +794,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
 
           {/* Story Rings */}
           {orderedStories.map((story) => {
-            const isSeen = seenSet.has(story._id);
+            const isSeen = seenSet.has(String(story._id));
             return (
               <Box
                 key={story._id}
@@ -999,16 +1152,21 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                     {isMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
                   </IconButton>
                 )}
-                <IconButton
-                  size="small"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenuAnchorEl(e.currentTarget);
-                  }}
-                  sx={{ color: '#FFFDF9' }}
-                >
-                  <MoreHorizontal size={17} />
-                </IconButton>
+
+                {/* Edit / Delete menu only shown to story owner */}
+                {viewerIsOwner && (
+                  <IconButton
+                    size="small"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuAnchorEl(e.currentTarget);
+                    }}
+                    sx={{ color: '#FFFDF9' }}
+                  >
+                    <MoreHorizontal size={17} />
+                  </IconButton>
+                )}
+
                 <IconButton
                   size="small"
                   onClick={(e) => {
@@ -1022,162 +1180,201 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               </Stack>
             </Stack>
 
-            <Menu
-              anchorEl={menuAnchorEl}
-              open={Boolean(menuAnchorEl)}
-              onClose={() => setMenuAnchorEl(null)}
-            >
-              <MenuItem onClick={() => openEditModal(viewingStory)}>
-                <ListItemIcon>
-                  <Pencil size={15} />
-                </ListItemIcon>
-                <ListItemText>Edit Story</ListItemText>
-              </MenuItem>
-              <MenuItem
-                onClick={() => handleDeleteStory(viewingStory._id)}
-                sx={{ color: 'error.main' }}
+            {viewerIsOwner && (
+              <Menu
+                anchorEl={menuAnchorEl}
+                open={Boolean(menuAnchorEl)}
+                onClose={() => setMenuAnchorEl(null)}
               >
-                <ListItemIcon>
-                  <Trash2 size={15} color="currentColor" />
-                </ListItemIcon>
-                <ListItemText>Delete Story</ListItemText>
-              </MenuItem>
-            </Menu>
+                <MenuItem onClick={() => openEditModal(viewingStory)}>
+                  <ListItemIcon>
+                    <Pencil size={15} />
+                  </ListItemIcon>
+                  <ListItemText primary="Edit Story" />
+                </MenuItem>
+                <MenuItem onClick={() => handleDeleteStory(viewingStory)} sx={{ color: 'error.main' }}>
+                  <ListItemIcon sx={{ color: 'error.main' }}>
+                    <Trash2 size={15} />
+                  </ListItemIcon>
+                  <ListItemText primary="Delete Story" />
+                </MenuItem>
+              </Menu>
+            )}
+
+            {/* Tap Left / Tap Right Zones */}
+            <Box
+              onClick={(e) => {
+                e.stopPropagation();
+                handlePrevStory();
+              }}
+              sx={{
+                position: 'absolute',
+                top: 64,
+                bottom: 84,
+                left: 0,
+                width: '30%',
+                zIndex: 4,
+                cursor: 'pointer',
+              }}
+            />
+            <Box
+              onClick={(e) => {
+                e.stopPropagation();
+                handleNextStory();
+              }}
+              sx={{
+                position: 'absolute',
+                top: 64,
+                bottom: 84,
+                right: 0,
+                width: '70%',
+                zIndex: 4,
+                cursor: 'pointer',
+              }}
+            />
 
             {/* Story Body */}
             <Box
               sx={{
-                position: 'relative',
                 flex: 1,
                 display: 'flex',
                 flexDirection: 'column',
-                justifyContent: 'space-between',
-                p: 2.25,
+                justifyContent: 'center',
+                alignItems: 'center',
+                px: 2.25,
+                py: 1.5,
+                zIndex: 3,
               }}
             >
-              {viewingStory.mediaType === 'image' && viewingStory.mediaUrl && (
+              {viewingStory.mediaType === 'video' && viewingStory.mediaUrl ? (
+                <Box
+                  component="video"
+                  src={viewingStory.mediaUrl}
+                  autoPlay
+                  playsInline
+                  muted={isMuted}
+                  controls={false}
+                  onEnded={handleNextStory}
+                  sx={{
+                    width: '100%',
+                    maxHeight: 280,
+                    objectFit: 'cover',
+                    borderRadius: 3,
+                    mb: 2,
+                    border: '1px solid rgba(255,253,249,0.2)',
+                  }}
+                />
+              ) : viewingStory.mediaType === 'image' && viewingStory.mediaUrl ? (
                 <Box
                   component="img"
                   src={viewingStory.mediaUrl}
-                  alt={viewingStory.dishName || viewingStory.userName}
+                  alt={viewingStory.dishName || viewingStory.userName || 'Story'}
                   sx={{
-                    position: 'absolute',
-                    inset: 0,
                     width: '100%',
-                    height: '100%',
+                    maxHeight: 280,
                     objectFit: 'cover',
-                    opacity: 0.72,
+                    borderRadius: 3,
+                    mb: 2,
+                    border: '1px solid rgba(255,253,249,0.2)',
                   }}
+                />
+              ) : (
+                <Box
+                  sx={{
+                    width: 52,
+                    height: 52,
+                    borderRadius: '50%',
+                    bgcolor: 'rgba(255,253,249,0.14)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    mb: 1.5,
+                  }}
+                >
+                  <Coffee size={24} color="#FDE68A" />
+                </Box>
+              )}
+
+              {viewingStory.rating && (
+                <Rating
+                  value={Number(viewingStory.rating) || 5}
+                  readOnly
+                  size="small"
+                  icon={<Star size={15} fill="#FBBF24" color="#FBBF24" />}
+                  emptyIcon={<Star size={15} color="rgba(255,253,249,0.35)" />}
+                  sx={{ mb: 1 }}
                 />
               )}
 
-              <Box
+              <Typography
+                variant={viewingStory.mediaType === 'text' ? 'h6' : 'body1'}
+                fontWeight={viewingStory.mediaType === 'text' ? 800 : 600}
+                align="center"
                 sx={{
-                  position: 'absolute',
-                  inset: 0,
-                  background:
-                    'linear-gradient(180deg, rgba(24,12,6,0.52) 0%, rgba(24,12,6,0.18) 45%, rgba(24,12,6,0.92) 100%)',
+                  lineHeight: 1.45,
+                  maxWidth: 340,
+                  textShadow: '0 1px 8px rgba(0,0,0,0.45)',
                 }}
-              />
+              >
+                {viewingStory.caption}
+              </Typography>
 
-              {/* Left / Right Tap Navigation */}
-              <Box
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handlePrevStory();
-                }}
-                sx={{
-                  position: 'absolute',
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: '28%',
-                  zIndex: 3,
-                  cursor: 'pointer',
-                }}
-              />
-              <Box
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleNextStory();
-                }}
-                sx={{
-                  position: 'absolute',
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: '28%',
-                  zIndex: 3,
-                  cursor: 'pointer',
-                }}
-              />
-
-              {/* Music Track Badge */}
-              <Box sx={{ position: 'relative', zIndex: 4 }}>
-                {viewingStory.music?.title && (
-                  <Chip
-                    size="small"
-                    icon={<Music size={12} />}
-                    label={`${viewingStory.music.title}${
-                      viewingStory.music.artist ? ` • ${viewingStory.music.artist}` : ''
-                    }`}
-                    sx={{
-                      maxWidth: '100%',
-                      fontWeight: 700,
-                      bgcolor: 'rgba(255,253,249,0.16)',
-                      color: '#FDE68A',
-                      backdropFilter: 'blur(6px)',
-                    }}
-                  />
-                )}
-              </Box>
-
-              {/* Bottom Caption, Rating & Like */}
-              <Box sx={{ position: 'relative', zIndex: 4, mt: 'auto' }}>
-                {Number(viewingStory.rating) > 0 && (
-                  <Stack direction="row" spacing={0.5} alignItems="center" sx={{ mb: 0.75 }}>
-                    <Star size={14} color="#FBBF24" fill="#FBBF24" />
-                    <Typography variant="caption" fontWeight={800} sx={{ color: '#FDE68A' }}>
-                      {viewingStory.rating} / 5 Rating
-                    </Typography>
-                  </Stack>
-                )}
-
-                <Typography
-                  variant={viewingStory.mediaType === 'text' ? 'h5' : 'body1'}
-                  fontWeight={viewingStory.mediaType === 'text' ? 800 : 600}
-                  sx={{ lineHeight: 1.4, color: '#FFFDF9' }}
-                >
-                  {viewingStory.caption}
-                </Typography>
-
-                <Stack
-                  direction="row"
-                  justifyContent="space-between"
-                  alignItems="center"
-                  sx={{ mt: 2 }}
-                >
-                  <Typography variant="caption" sx={{ color: 'rgba(255,253,249,0.72)' }}>
-                    Hold to pause • Tap edges for next/prev
-                  </Typography>
-
-                  <Stack direction="row" spacing={0.5} alignItems="center">
-                    <IconButton
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleLikeStory(viewingStory._id);
-                      }}
-                      sx={{ color: '#FFFDF9' }}
-                    >
-                      <Heart size={22} color="#F87171" fill="#F87171" />
-                    </IconButton>
-                    <Typography variant="body2" fontWeight={800}>
-                      {Number(viewingStory.likes || 0)}
-                    </Typography>
-                  </Stack>
-                </Stack>
-              </Box>
+              {viewingStory.music?.title && (
+                <Chip
+                  size="small"
+                  icon={<Music size={13} />}
+                  label={
+                    viewingStory.music.artist
+                      ? `${viewingStory.music.title} • ${viewingStory.music.artist}`
+                      : viewingStory.music.title
+                  }
+                  sx={{
+                    mt: 2,
+                    maxWidth: '92%',
+                    bgcolor: 'rgba(255,253,249,0.16)',
+                    color: '#FFFDF9',
+                    fontWeight: 700,
+                    '& .MuiChip-icon': { color: '#FBBF24' },
+                  }}
+                />
+              )}
             </Box>
+
+            {/* Story Footer: One Like Per User Per Story */}
+            <Stack
+              direction="row"
+              justifyContent="space-between"
+              alignItems="center"
+              sx={{ px: 2, py: 1.5, zIndex: 6, bgcolor: 'rgba(0,0,0,0.22)' }}
+            >
+              <Button
+                size="small"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleLikeStory(viewingStory._id);
+                }}
+                startIcon={
+                  <Heart
+                    size={17}
+                    fill={viewerHasLiked ? '#EF4444' : 'none'}
+                    color={viewerHasLiked ? '#EF4444' : '#FFFDF9'}
+                  />
+                }
+                sx={{
+                  color: '#FFFDF9',
+                  fontWeight: 800,
+                  borderRadius: 99,
+                  px: 1.5,
+                  bgcolor: viewerHasLiked ? 'rgba(239,68,68,0.22)' : 'rgba(255,253,249,0.12)',
+                }}
+              >
+                {viewingStory.likesCount || 0} {viewerHasLiked ? 'Liked' : 'Like'}
+              </Button>
+
+              <Typography variant="caption" sx={{ color: 'rgba(255,253,249,0.75)' }}>
+                {activeStoryIndex + 1} / {orderedStories.length}
+              </Typography>
+            </Stack>
           </Box>
         )}
       </Dialog>
@@ -1192,31 +1389,21 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
           sx: {
             borderRadius: 3.5,
             bgcolor: CHAI_UI.canvas,
-            color: CHAI_UI.ink,
             border: `1px solid ${CHAI_UI.border}`,
           },
         }}
       >
-        <Box component="form" onSubmit={handleSaveStory} sx={{ p: { xs: 2, sm: 2.5 } }}>
-          <Stack
-            direction="row"
-            justifyContent="space-between"
-            alignItems="center"
-            sx={{ mb: 2 }}
-          >
+        <Box component="form" onSubmit={handleSaveStory} sx={{ p: { xs: 2, sm: 3 } }}>
+          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }}>
             <Box>
-              <Typography variant="h6" fontWeight={800}>
-                {editingStoryId ? 'Edit Tapri Story' : 'Share Your Chai & Food Story'}
+              <Typography variant="h6" fontWeight={800} sx={{ color: CHAI_UI.ink }}>
+                {editingStoryId ? 'Edit Your Tapri Story' : 'Post a Chai Tapri Story'}
               </Typography>
               <Typography variant="caption" sx={{ color: CHAI_UI.inkMuted }}>
-                Photo ya text card ke saath apna kulhad experience share karein
+                Photo, 30s video ya text vibe share karein
               </Typography>
             </Box>
-            <IconButton
-              size="small"
-              onClick={() => setStoryModalOpen(false)}
-              disabled={submitting}
-            >
+            <IconButton onClick={() => setStoryModalOpen(false)} disabled={submitting}>
               <X size={18} />
             </IconButton>
           </Stack>
@@ -1228,48 +1415,49 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
           )}
 
           <Stack spacing={1.75}>
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.25}>
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
               <TextField
                 required
                 fullWidth
                 size="small"
                 label="Your Name"
-                placeholder="e.g. Rohan / Chai Lover"
                 value={storyForm.userName}
                 onChange={(e) => setStoryForm((p) => ({ ...p, userName: e.target.value }))}
               />
               <TextField
                 fullWidth
                 size="small"
-                label="Phone (Optional)"
-                placeholder="98XXXXXXXX"
+                label="Phone (For Edit/Delete Owner Check)"
+                placeholder="10-digit mobile"
                 value={storyForm.userPhone}
                 onChange={(e) => setStoryForm((p) => ({ ...p, userPhone: e.target.value }))}
               />
             </Stack>
 
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.25} alignItems="center">
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems="center">
               <TextField
                 fullWidth
                 size="small"
-                label="Chai / Dish Name"
-                placeholder="e.g. Adrak Kulhad Chai & Bun Maska"
+                label="Chai / Dish Name (Optional)"
+                placeholder="e.g. Kulhad Adrak Chai"
                 value={storyForm.dishName}
                 onChange={(e) => setStoryForm((p) => ({ ...p, dishName: e.target.value }))}
               />
-              <Box sx={{ minWidth: 140 }}>
-                <Typography variant="caption" fontWeight={700} sx={{ color: CHAI_UI.inkMuted }} display="block">
+              <Box sx={{ flexShrink: 0 }}>
+                <Typography variant="caption" display="block" sx={{ color: CHAI_UI.inkMuted, fontWeight: 700 }}>
                   Rating
                 </Typography>
                 <Rating
-                  size="small"
                   value={Number(storyForm.rating) || 5}
                   onChange={(_, val) => setStoryForm((p) => ({ ...p, rating: val || 5 }))}
                 />
               </Box>
             </Stack>
 
-            <Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
+            <Box>
+              <Typography variant="caption" fontWeight={800} sx={{ color: CHAI_UI.inkMuted, mb: 0.75 }} display="block">
+                Story Format
+              </Typography>
               <ToggleButtonGroup
                 exclusive
                 size="small"
@@ -1280,33 +1468,20 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               >
                 <ToggleButton value="image" sx={{ fontWeight: 700, px: 1.5 }}>
                   <ImageIcon size={15} style={{ marginRight: 6 }} />
-                  Photo Story
+                  Photo
+                </ToggleButton>
+                <ToggleButton value="video" sx={{ fontWeight: 700, px: 1.5 }}>
+                  <Video size={15} style={{ marginRight: 6 }} />
+                  Video (Max 30s)
                 </ToggleButton>
                 <ToggleButton value="text" sx={{ fontWeight: 700, px: 1.5 }}>
                   <Type size={15} style={{ marginRight: 6 }} />
                   Text Card
                 </ToggleButton>
               </ToggleButtonGroup>
+            </Box>
 
-              <TextField
-                select
-                size="small"
-                label="Story Duration"
-                value={storyForm.durationMinutes}
-                onChange={(e) =>
-                  setStoryForm((p) => ({ ...p, durationMinutes: Number(e.target.value) }))
-                }
-                sx={{ minWidth: 175 }}
-              >
-                {DURATION_OPTIONS.map((opt) => (
-                  <MenuItem key={opt.minutes} value={opt.minutes}>
-                    {opt.label}
-                  </MenuItem>
-                ))}
-              </TextField>
-            </Stack>
-
-            {storyForm.mediaType === 'image' ? (
+            {(storyForm.mediaType === 'image' || storyForm.mediaType === 'video') && (
               <Paper
                 elevation={0}
                 sx={{
@@ -1316,65 +1491,109 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                   border: `1px dashed ${CHAI_UI.border}`,
                 }}
               >
-                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.25} alignItems="center">
+                <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap">
                   <Button
                     component="label"
-                    variant="outlined"
                     size="small"
-                    startIcon={<Camera size={15} />}
-                    disabled={uploadingPhoto}
+                    variant="outlined"
+                    disabled={uploadingMedia}
                     sx={{
                       borderColor: CHAI_UI.primary,
                       color: CHAI_UI.primary,
-                      fontWeight: 700,
-                      flexShrink: 0,
+                      fontWeight: 800,
+                      borderRadius: 2,
                     }}
                   >
-                    {uploadingPhoto ? 'Uploading...' : 'Choose Photo'}
-                    <input hidden type="file" accept="image/*" onChange={handlePhoneImageChange} />
+                    {uploadingMedia
+                      ? 'Uploading to Cloudinary...'
+                      : storyForm.mediaType === 'video'
+                        ? 'Choose Video (<=30s)'
+                        : 'Choose Photo'}
+                    <input
+                      type="file"
+                      hidden
+                      accept={storyForm.mediaType === 'video' ? 'video/*' : 'image/*'}
+                      onChange={handlePhoneMediaChange}
+                    />
                   </Button>
 
-                  <TextField
-                    fullWidth
-                    size="small"
-                    label="Or Paste Image URL"
-                    value={storyForm.mediaUrl}
-                    onChange={(e) => setStoryForm((p) => ({ ...p, mediaUrl: e.target.value }))}
+                  {storyForm.mediaUrl && (
+                    <Typography variant="caption" sx={{ color: 'success.main', fontWeight: 700 }}>
+                      Media ready
+                    </Typography>
+                  )}
+                </Stack>
+
+                {storyForm.mediaType === 'video' && storyForm.mediaUrl && (
+                  <Box
+                    component="video"
+                    src={storyForm.mediaUrl}
+                    controls
+                    sx={{ mt: 1.25, width: '100%', maxHeight: 160, borderRadius: 2 }}
                   />
-                </Stack>
+                )}
+                {storyForm.mediaType === 'image' && storyForm.mediaUrl && (
+                  <Box
+                    component="img"
+                    src={storyForm.mediaUrl}
+                    alt="Story preview"
+                    sx={{ mt: 1.25, width: '100%', maxHeight: 160, objectFit: 'cover', borderRadius: 2 }}
+                  />
+                )}
               </Paper>
-            ) : (
-              <Box>
-                <Typography variant="caption" fontWeight={700} sx={{ color: CHAI_UI.inkMuted }}>
-                  Card Background Shade
-                </Typography>
-                <Stack direction="row" spacing={1} sx={{ mt: 0.75 }}>
-                  {TAPRI_CARD_COLORS.map((c) => (
-                    <Box
-                      key={c.hex}
-                      onClick={() => setStoryForm((p) => ({ ...p, bgColor: c.hex }))}
-                      sx={{
-                        width: 30,
-                        height: 30,
-                        borderRadius: '50%',
-                        bgcolor: c.hex,
-                        cursor: 'pointer',
-                        border:
-                          storyForm.bgColor === c.hex
-                            ? `3px solid ${CHAI_UI.accent}`
-                            : `1px solid ${CHAI_UI.border}`,
-                      }}
-                    />
-                  ))}
-                </Stack>
-              </Box>
             )}
 
             <TextField
-              select
-              size="small"
+              required
               fullWidth
-              label="Story Music Vibe"
+              multiline
+              rows={3}
+              size="small"
+              label="Caption / Review"
+              placeholder="Chai kaisi lagi ya late-night tapri vibe share karein..."
+              value={storyForm.caption}
+              onChange={(e) => setStoryForm((p) => ({ ...p, caption: e.target.value }))}
+            />
+
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
+              <TextField
+                select
+                fullWidth
+                size="small"
+                label="Story Duration"
+                value={storyForm.durationMinutes}
+                onChange={(e) =>
+                  setStoryForm((p) => ({ ...p, durationMinutes: Number(e.target.value) }))
+                }
+              >
+                {DURATION_OPTIONS.map((opt) => (
+                  <MenuItem key={opt.minutes} value={opt.minutes}>
+                    {opt.label}
+                  </MenuItem>
+                ))}
+              </TextField>
+
+              <TextField
+                select
+                fullWidth
+                size="small"
+                label="Background Theme"
+                value={storyForm.bgColor}
+                onChange={(e) => setStoryForm((p) => ({ ...p, bgColor: e.target.value }))}
+              >
+                {TAPRI_CARD_COLORS.map((c) => (
+                  <MenuItem key={c.hex} value={c.hex}>
+                    {c.label}
+                  </MenuItem>
+                ))}
+              </TextField>
+            </Stack>
+
+            <TextField
+              select
+              fullWidth
+              size="small"
+              label="Background Music"
               value={storyForm.musicTrackId}
               onChange={(e) => handleMusicPresetChange(e.target.value)}
             >
@@ -1384,18 +1603,6 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 </MenuItem>
               ))}
             </TextField>
-
-            <TextField
-              required
-              multiline
-              rows={2}
-              size="small"
-              fullWidth
-              label="Caption / Chai Review"
-              placeholder="Aaj ki adrak chai ekdam kadak thi..."
-              value={storyForm.caption}
-              onChange={(e) => setStoryForm((p) => ({ ...p, caption: e.target.value }))}
-            />
 
             <Stack direction="row" justifyContent="flex-end" spacing={1} sx={{ pt: 1 }}>
               <Button
@@ -1408,10 +1615,9 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               <Button
                 type="submit"
                 variant="contained"
-                disabled={submitting || uploadingPhoto}
+                disabled={submitting || uploadingMedia}
                 sx={{
                   bgcolor: CHAI_UI.primary,
-                  color: '#FFFDF9',
                   fontWeight: 800,
                   borderRadius: 2.5,
                   px: 2.5,
@@ -1421,8 +1627,8 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 {submitting
                   ? 'Saving...'
                   : editingStoryId
-                  ? 'Save Changes'
-                  : 'Publish Story'}
+                    ? 'Update Story'
+                    : 'Share Story'}
               </Button>
             </Stack>
           </Stack>
