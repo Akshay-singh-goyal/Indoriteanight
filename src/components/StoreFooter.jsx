@@ -75,7 +75,7 @@ export default function StoreFooter({
                 <Coffee size={16} />
               </Box>
               <Typography variant="subtitle1" fontWeight={800} sx={{ color: FOOTER_THEME.ink }}>
-                Indori Night Tea
+                Indori Tea Night
               </Typography>
             </Stack>
 
