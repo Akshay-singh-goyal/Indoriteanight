@@ -50,12 +50,15 @@ import {
 import { erpApi, socket, connectSocket } from '../services/api';
 import BannerAndStoriesSection from '../components/BannerAndStoriesSection';
 import DirectUpiPaymentModal from '../components/DirectUpiPaymentModal';
+import StoreFooter from '../components/StoreFooter';
+import RefundPolicyPage from './RefundPolicyPage';
 
 const MIN_ORDER_SUBTOTAL = 120;
 const TIP_PRESETS = [0, 10, 20, 30, 50];
 const CART_STORAGE_KEY = 'ck_customer_cart_v1';
 const CUSTOMER_PROFILE_STORAGE_KEY = 'ck_customer_profile_v1';
 const LAST_ORDER_STORAGE_KEY = 'ck_last_order_number_v1';
+
 
 // Chai & Kulhad Color Palette
 const CHAI_THEME = {
@@ -117,6 +120,7 @@ function getRiderDetails(order) {
   const vehicleNumber = d.vehicleNumber || legacy.vehicleNumber || '';
   const mode = d.mode || '';
   const tipAmount = Number(order.tipAmount ?? d.tipAmount ?? 0) || 0;
+  const [policyOpen, setPolicyOpen] = useState(false);
 
 
   if (!name && !phone && !vehicleNumber && tipAmount <= 0) return null;
@@ -265,6 +269,7 @@ function renderOrderPaymentAndStatusAlert(order, storeConfig) {
   );
 }
 
+
 export default function CustomerStorefront() {
   const [storeConfig, setStoreConfig] = useState(null);
   const [categories, setCategories] = useState([]);
@@ -316,6 +321,9 @@ export default function CustomerStorefront() {
   });
   const [trackedOrder, setTrackedOrder] = useState(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
+  // Policy page modal state
+  const [policyOpen, setPolicyOpen] = useState(false);
+
 
   const [toast, setToast] = useState({ open: false, severity: 'info', message: '' });
 
@@ -637,7 +645,6 @@ export default function CustomerStorefront() {
     const effectiveOrderAmount = Number(subtotal ?? grandTotal ?? 0);
     const isBelowMinOrder = effectiveOrderAmount < MIN_ORDER_AMOUNT;
     const amountShortForMinOrder = Math.max(0, MIN_ORDER_AMOUNT - effectiveOrderAmount);
-
   const handleApplyCoupon = async () => {
     if (!couponCode.trim()) return;
     try {
@@ -1939,6 +1946,16 @@ export default function CustomerStorefront() {
           }
         />
       )}
+        {/* Cancellation & Refund Policy Dialog */}
+      <Dialog
+        open={policyOpen}
+        onClose={() => setPolicyOpen(false)}
+        maxWidth="md"
+        fullWidth
+        scroll="paper"
+      >
+        <RefundPolicyPage onBack={() => setPolicyOpen(false)} />
+      </Dialog>
 
       <Snackbar
         open={toast.open}
@@ -1949,6 +1966,17 @@ export default function CustomerStorefront() {
           {toast.message}
         </Alert>
       </Snackbar>
+       {/* Storefront Footer */}
+        <StoreFooter
+          onOpenPolicy={() => setPolicyOpen(true)}
+          instagramUrl={storeConfig?.instagramUrl || 'https://www.instagram.com/'}
+          whatsappUrl={storeConfig?.whatsappUrl || 'https://wa.me/916263615262'}
+          websiteUrl="/https://indoriteanight.vercel.app"
+        />
+
     </Box>
   );
 }
+
+
+     
