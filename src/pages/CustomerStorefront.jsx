@@ -117,10 +117,7 @@ function getRiderDetails(order) {
   const vehicleNumber = d.vehicleNumber || legacy.vehicleNumber || '';
   const mode = d.mode || '';
   const tipAmount = Number(order.tipAmount ?? d.tipAmount ?? 0) || 0;
-  const MIN_ORDER_AMOUNT = 120;
-const effectiveOrderAmount = Number(subtotal ?? grandTotal ?? 0);
-const isBelowMinOrder = effectiveOrderAmount < MIN_ORDER_AMOUNT;
-const amountShortForMinOrder = Math.max(0, MIN_ORDER_AMOUNT - effectiveOrderAmount);
+
 
   if (!name && !phone && !vehicleNumber && tipAmount <= 0) return null;
   return { name, phone, vehicleNumber, mode, tipAmount };
@@ -635,7 +632,11 @@ export default function CustomerStorefront() {
     return Math.round(taxable * (gstPct / 100));
   }, [storeConfig, subtotal, discountAmount]);
 
-  const grandTotal = Math.max(0, subtotal - discountAmount + deliveryFee + taxAmount + cleanTip);
+    const grandTotal = Math.max(0, subtotal - discountAmount + deliveryFee + taxAmount + cleanTip);
+    const MIN_ORDER_AMOUNT = 120;
+    const effectiveOrderAmount = Number(subtotal ?? grandTotal ?? 0);
+    const isBelowMinOrder = effectiveOrderAmount < MIN_ORDER_AMOUNT;
+    const amountShortForMinOrder = Math.max(0, MIN_ORDER_AMOUNT - effectiveOrderAmount);
 
   const handleApplyCoupon = async () => {
     if (!couponCode.trim()) return;
