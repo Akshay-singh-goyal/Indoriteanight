@@ -182,10 +182,10 @@ export default function StoreFooter({
           spacing={0.5}
         >
           <Typography variant="caption" sx={{ color: FOOTER_THEME.inkMuted }}>
-            © {new Date().getFullYear()} Indori Night Tea. All rights reserved.
+            © {new Date().getFullYear()} Indori Tea Night. All rights reserved.
           </Typography>
           <Typography variant="caption" sx={{ color: FOOTER_THEME.inkMuted }}>
-            COD 2 cancels = COD disabled • +15 min delay buffer • No refund after rider handover
+           
           </Typography>
         </Stack>
       </Paper>
