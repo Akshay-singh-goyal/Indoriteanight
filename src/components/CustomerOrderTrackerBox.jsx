@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Paper, Typography, Stack, Chip } from '@mui/material';
 import { Clock, Bike } from 'lucide-react';
 import { io } from 'socket.io-client';
@@ -15,24 +15,54 @@ const STAGE_BADGES = {
 };
 
 export default function CustomerOrderTrackerBox({ order, onOrderLiveUpdate }) {
-  useEffect(() => {
-    if (!order?._id && !order?.orderNumber) return;
+  const orderId = order?._id ? String(order._id) : '';
+  const orderNumber = order?.orderNumber ? String(order.orderNumber) : '';
 
-    const socketUrl =
-      import.meta?.env?.VITE_API_URL?.replace(/\/api\/?$/, '') ||
-      window.location.origin;
-    const socket = io(socketUrl, { transports: ['websocket', 'polling'] });
+  const onUpdateRef = useRef(onOrderLiveUpdate);
+  const orderMatchRef = useRef({ orderId, orderNumber });
+
+  useEffect(() => {
+    onUpdateRef.current = onOrderLiveUpdate;
+  }, [onOrderLiveUpdate]);
+
+  useEffect(() => {
+    orderMatchRef.current = { orderId, orderNumber };
+  }, [orderId, orderNumber]);
+
+  useEffect(() => {
+    if (!orderId && !orderNumber) return;
+
+    const rawApiUrl = import.meta?.env?.VITE_API_URL || '';
+    const socketUrl = rawApiUrl
+      ? rawApiUrl.replace(/\/api\/?$/, '')
+      : window.location.origin;
+
+    const socket = io(socketUrl, {
+      transports: ['websocket', 'polling'],
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+    });
 
     const handleStageEvent = (payload) => {
-      const sameId =
-        order?._id && payload?.orderId && String(payload.orderId) === String(order._id);
-      const sameNum =
-        order?.orderNumber &&
-        payload?.orderNumber &&
-        String(payload.orderNumber).toLowerCase() === String(order.orderNumber).toLowerCase();
+      const updatedOrder = payload?.order;
+      if (!updatedOrder) return;
 
-      if ((sameId || sameNum) && payload?.order) {
-        onOrderLiveUpdate?.(payload.order);
+      const { orderId: currentId, orderNumber: currentNum } = orderMatchRef.current;
+
+      const sameId =
+        currentId &&
+        (payload?.orderId || updatedOrder?._id) &&
+        String(payload?.orderId || updatedOrder?._id) === currentId;
+
+      const payloadOrderNum = payload?.orderNumber || updatedOrder?.orderNumber;
+      const sameNum =
+        currentNum &&
+        payloadOrderNum &&
+        String(payloadOrderNum).toLowerCase() === currentNum.toLowerCase();
+
+      if (sameId || sameNum) {
+        onUpdateRef.current?.(updatedOrder);
       }
     };
 
@@ -40,9 +70,11 @@ export default function CustomerOrderTrackerBox({ order, onOrderLiveUpdate }) {
     socket.on('delivery:order_assigned', handleStageEvent);
 
     return () => {
+      socket.off('delivery:stage_updated', handleStageEvent);
+      socket.off('delivery:order_assigned', handleStageEvent);
       socket.disconnect();
     };
-  }, [order?._id, order?.orderNumber, onOrderLiveUpdate]);
+  }, [orderId, orderNumber]);
 
   if (!order) return null;
 
@@ -92,7 +124,12 @@ export default function CustomerOrderTrackerBox({ order, onOrderLiveUpdate }) {
       {logs.length > 0 && (
         <Stack spacing={0.5} sx={{ mt: 1.25, pt: 1, borderTop: '1px dashed #EAD7C0' }}>
           {logs.map((item, index) => (
-            <Stack key={index} direction="row" justifyContent="space-between" alignItems="center">
+            <Stack
+              key={item?._id || `${item?.stage || 'log'}-${index}`}
+              direction="row"
+              justifyContent="space-between"
+              alignItems="center"
+            >
               <Typography variant="caption" fontWeight={700} sx={{ color: '#29150A' }}>
                 • {item.label || item.stage}
               </Typography>
