@@ -5,6 +5,7 @@ import {
   Typography,
   Stack,
   IconButton,
+  Button,
   Link,
   Divider,
 } from '@mui/material';
@@ -15,6 +16,7 @@ import {
   Globe,
   FileText,
   Clock,
+  Bike,
 } from 'lucide-react';
 
 const FOOTER_THEME = {
@@ -22,6 +24,7 @@ const FOOTER_THEME = {
   warmSurface: '#FFF7ED',
   border: '#EAD7C0',
   primary: '#9A3412',
+  primaryHover: '#7C2D12',
   ink: '#29150A',
   inkMuted: '#6F4E37',
 };
@@ -31,6 +34,7 @@ export default function StoreFooter({
   instagramUrl = 'https://instagram.com/',
   whatsappUrl = 'https://wa.me/919999999999',
   websiteUrl = '/',
+  deliveryPartnerUrl = '/delivery-partner',
 }) {
   const handlePolicyClick = (e) => {
     if (onOpenPolicy) {
@@ -79,7 +83,10 @@ export default function StoreFooter({
               </Typography>
             </Stack>
 
-            <Typography variant="caption" sx={{ color: FOOTER_THEME.inkMuted, display: 'block', mt: 0.6 }}>
+            <Typography
+              variant="caption"
+              sx={{ color: FOOTER_THEME.inkMuted, display: 'block', mt: 0.6 }}
+            >
               Kulhad chai, bun maska &amp; late-night snacks in Indore (Vijay Nagar, Palasia, Geeta Bhawan, LIG).
             </Typography>
 
@@ -91,7 +98,7 @@ export default function StoreFooter({
             </Stack>
           </Box>
 
-          {/* Policy Link & Social Media Icons */}
+          {/* Delivery Partner CTA, Policy Link & Social Media Icons */}
           <Stack
             direction="row"
             spacing={1.25}
@@ -99,6 +106,30 @@ export default function StoreFooter({
             flexWrap="wrap"
             useFlexGap
           >
+            <Button
+              size="small"
+              variant="outlined"
+              component="a"
+              href={deliveryPartnerUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              startIcon={<Bike size={15} />}
+              sx={{
+                borderColor: FOOTER_THEME.primary,
+                color: FOOTER_THEME.primary,
+                fontWeight: 800,
+                fontSize: '0.8rem',
+                borderRadius: 2,
+                textTransform: 'none',
+                '&:hover': {
+                  bgcolor: FOOTER_THEME.warmSurface,
+                  borderColor: FOOTER_THEME.primaryHover,
+                },
+              }}
+            >
+              Become a ITN Delivery Partner
+            </Button>
+
             <Link
               href="/refund-policy"
               onClick={handlePolicyClick}
@@ -118,15 +149,6 @@ export default function StoreFooter({
                 cursor: 'pointer',
               }}
             >
-              <Button
-  variant="outlined"
-  component="a"
-  href="/delivery-partner"
-  target="_blank"
-  rel="noopener noreferrer"
->
-  Become a ITN Delivery Partner
-</Button>
               <FileText size={14} />
               Cancellation &amp; Refund Policy
             </Link>
@@ -194,7 +216,7 @@ export default function StoreFooter({
             © {new Date().getFullYear()} Indori Tea Night. All rights reserved.
           </Typography>
           <Typography variant="caption" sx={{ color: FOOTER_THEME.inkMuted }}>
-           
+            Late-Night Kulhad Chai &amp; Bun Maska • Indore
           </Typography>
         </Stack>
       </Paper>
