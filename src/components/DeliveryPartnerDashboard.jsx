@@ -45,7 +45,7 @@ import { io } from 'socket.io-client';
 import { http } from '../services/api';
 
 const PARTNER_STORAGE_KEY = 'tapri_delivery_partner_phone_v1';
-const ADMIN_EMERGENCY_PHONE = '919999999999'; // Apna admin emergency number daalein
+const ADMIN_EMERGENCY_PHONE = '916263615262'; // Apna admin emergency number daalein
 
 const RIDER_THEME = {
   canvas: '#FDF8F2',

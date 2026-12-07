@@ -1869,7 +1869,7 @@ export default function CustomerStorefront() {
       </Dialog>
 
       {/* Track Order Dialog */}
-    {/* Track Order Dialog */}
+   {/* Track Order Dialog */}
       <Dialog
         open={trackOpen}
         onClose={() => setTrackOpen(false)}
@@ -1922,7 +1922,7 @@ export default function CustomerStorefront() {
 
               <CustomerOrderTrackerBox
                 order={trackedOrder}
-                onOrderLiveUpdate={(updatedOrder) => setTrackedOrder(updatedOrder)}
+                onOrderLiveUpdate={handleTrackedOrderLiveUpdate}
               />
 
               {trackedRider && (trackedRider.name || trackedRider.phone) && (
@@ -1947,7 +1947,7 @@ export default function CustomerStorefront() {
           open={upiModalOpen}
           onClose={() => setUpiModalOpen(false)}
           order={placedOrder}
-          amount={placedOrder?.totalAmount || grandTotal}
+          amount={placedOrder?.totalAmount ?? grandTotal ?? 0}
           storeConfig={storeConfig}
           paymentRef={upiPaymentRef}
           onChangePaymentRef={setUpiPaymentRef}
