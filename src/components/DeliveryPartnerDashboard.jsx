@@ -5,7 +5,6 @@ import {
   Typography,
   Stack,
   Button,
-  IconButton,
   Chip,
   TextField,
   MenuItem,
@@ -40,11 +39,17 @@ import {
   Bike,
   Volume2,
   LogOut,
+  Wifi,
+  QrCode,
+  Wallet,
+  Copy,
+  Lock,
 } from 'lucide-react';
 import { io } from 'socket.io-client';
-import { http } from '../services/api';
+import { http, socket as sharedSocket, connectSocket } from '../services/api';
 
 const PARTNER_STORAGE_KEY = 'tapri_delivery_partner_phone_v1';
+const STORE_UPI_STORAGE_KEY = 'tapri_store_upi_id_v1';
 const ADMIN_EMERGENCY_PHONE = '916263615262'; // Apna admin emergency number daalein
 
 const RIDER_THEME = {
@@ -59,14 +64,67 @@ const RIDER_THEME = {
   inkMuted: '#6F4E37',
 };
 
-const STAGE_FLOW = [
-  { key: 'Assigned', label: 'New Order Assigned' },
-  { key: 'Accepted', label: 'Order Accepted' },
-  { key: 'ArrivedAtRestaurant', label: 'Arrived at Kitchen' },
-  { key: 'PickedUp', label: 'Order Picked Up' },
-  { key: 'ReachedCustomer', label: 'Reached Customer Location' },
-  { key: 'Delivered', label: 'Delivered' },
+const ACTIVE_STAGES = [
+  'Assigned',
+  'Accepted',
+  'ArrivedAtRestaurant',
+  'PickedUp',
+  'ReachedCustomer',
 ];
+
+function getCustomerName(order) {
+  return (
+    order?.customerName ||
+    order?.customerSnapshot?.name ||
+    order?.customer?.name ||
+    'Customer'
+  );
+}
+
+function getCustomerPhone(order) {
+  return (
+    order?.customerPhone ||
+    order?.customerSnapshot?.phone ||
+    order?.customer?.phone ||
+    ''
+  );
+}
+
+function getCustomerAddress(order) {
+  return (
+    order?.deliveryAddress ||
+    order?.customerSnapshot?.address ||
+    order?.customer?.address ||
+    'Address not available'
+  );
+}
+
+function getCustomerArea(order) {
+  return order?.area || order?.customerSnapshot?.area || order?.customer?.area || '';
+}
+
+function isCodOrder(order) {
+  const pm = String(order?.paymentMethod || '').trim().toUpperCase();
+  return pm === 'COD' || pm === 'CASH';
+}
+
+function extractUpiId(rawValue) {
+  if (!rawValue) return '';
+  const match = String(rawValue).match(/[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+/);
+  return match ? match[0] : '';
+}
+
+function resolveSocketOrigin() {
+  try {
+    const raw = import.meta?.env?.VITE_API_URL || import.meta?.env?.VITE_BACKEND_URL || '';
+    if (raw && /^https?:\/\//i.test(raw)) {
+      return new URL(raw).origin;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return window.location.origin;
+}
 
 // Built-in Web Audio API Loud Ringing Bell (No external MP3 needed)
 function playAlarmChime(audioCtxRef) {
@@ -95,7 +153,13 @@ function playAlarmChime(audioCtxRef) {
       osc.start(now + idx * 0.22);
       osc.stop(now + idx * 0.22 + 0.21);
     });
-  } catch (_) {}
+
+    if (typeof navigator !== 'undefined' && navigator.vibrate) {
+      navigator.vibrate([250, 120, 250]);
+    }
+  } catch {
+    // ignore audio errors before user interaction
+  }
 }
 
 export default function DeliveryPartnerDashboard() {
@@ -122,6 +186,17 @@ export default function DeliveryPartnerDashboard() {
   const [historyOrders, setHistoryOrders] = useState([]);
   const [notices, setNotices] = useState([]);
   const [tabIndex, setTabIndex] = useState(0); // 0: Active Orders, 1: Noticeboard, 2: History
+  const [socketConnected, setSocketConnected] = useState(false);
+
+  const [storeBusinessName, setStoreBusinessName] = useState('Indori Night Tea');
+  const [merchantUpiId, setMerchantUpiId] = useState(
+    () =>
+      import.meta?.env?.VITE_STORE_UPI_ID ||
+      localStorage.getItem(STORE_UPI_STORAGE_KEY) ||
+      ''
+  );
+  const [qrModalOrder, setQrModalOrder] = useState(null);
+  const [upiCopied, setUpiCopied] = useState(false);
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [emergencyOpen, setEmergencyOpen] = useState(false);
@@ -131,7 +206,7 @@ export default function DeliveryPartnerDashboard() {
 
   const audioCtxRef = useRef(null);
 
-  // Check if any assigned order is waiting for Accept/Reject -> ring long bell
+  const hasIncompleteOrders = activeOrders.length > 0;
   const pendingIncomingOrder = activeOrders.find((o) => o.deliveryStage === 'Assigned');
 
   useEffect(() => {
@@ -145,17 +220,44 @@ export default function DeliveryPartnerDashboard() {
     return () => clearInterval(bellInterval);
   }, [pendingIncomingOrder?._id]);
 
+  // Fetch store UPI ID from storefront config (for COD QR payment)
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await http.get('/storefront');
+        const data = res?.data || res;
+        const cfg = data?.settings || data;
+        if (cfg?.businessName) {
+          setStoreBusinessName(cfg.businessName);
+        }
+        const foundUpi =
+          extractUpiId(cfg?.upiId) ||
+          extractUpiId(cfg?.paymentUpiId) ||
+          extractUpiId(cfg?.bankDetails);
+        if (foundUpi) {
+          setMerchantUpiId(foundUpi);
+          localStorage.setItem(STORE_UPI_STORAGE_KEY, foundUpi);
+        }
+      } catch {
+        // fallback to partner/stored UPI if storefront endpoint not available
+      }
+    })();
+  }, []);
+
   const loadPartnerDashboard = useCallback(async (partnerId) => {
     if (!partnerId) return;
     try {
       const res = await http.get(`/delivery-partners/${partnerId}/dashboard`);
-      if (res?.success) {
-        setPartner(res.partner);
-        setActiveOrders(res.activeOrders || []);
-        setHistoryOrders(res.historyOrders || []);
-        setNotices(res.notices || []);
+      const data = res?.data?.success ? res.data : res;
+      if (data?.success) {
+        setPartner(data.partner);
+        setActiveOrders(data.activeOrders || []);
+        setHistoryOrders(data.historyOrders || []);
+        setNotices(data.notices || []);
       }
-    } catch (_) {}
+    } catch {
+      // silent background sync failure
+    }
   }, []);
 
   // Auto-login if phone stored in localStorage
@@ -167,43 +269,147 @@ export default function DeliveryPartnerDashboard() {
       setLoading(true);
       try {
         const res = await http.get(`/delivery-partners/by-phone/${saved}`);
-        if (res?.success && res.partner) {
-          setPartner(res.partner);
-          await loadPartnerDashboard(res.partner._id);
+        const data = res?.data?.success ? res.data : res;
+        if (data?.success && data.partner) {
+          setPartner(data.partner);
+          await loadPartnerDashboard(data.partner._id);
         }
-      } catch (_) {
+      } catch {
+        // stay on login screen if not found
       } finally {
         setLoading(false);
       }
     })();
   }, [loadPartnerDashboard]);
 
-  // Real-time Socket.IO connection for instant order alerts & noticeboard updates
+  // Real-time Socket.IO connection + instant order assignment without refresh
   useEffect(() => {
     if (!partner?._id) return;
 
-    const socketUrl =
-      import.meta?.env?.VITE_API_URL?.replace(/\/api\/?$/, '') ||
-      window.location.origin;
-    const socket = io(socketUrl, { transports: ['websocket', 'polling'] });
+    const partnerId = String(partner._id);
+    let activeSocket = sharedSocket;
+    let createdLocalSocket = false;
 
-    socket.on('delivery:order_assigned', (payload) => {
-      if (String(payload?.partnerId) === String(partner._id)) {
-        loadPartnerDashboard(partner._id);
-        setTabIndex(0);
+    if (activeSocket) {
+      connectSocket?.();
+      setSocketConnected(Boolean(activeSocket.connected));
+    } else {
+      activeSocket = io(resolveSocketOrigin(), {
+        transports: ['websocket', 'polling'],
+        reconnection: true,
+        reconnectionAttempts: Infinity,
+        reconnectionDelay: 1000,
+      });
+      createdLocalSocket = true;
+    }
+
+    const upsertActiveOrder = (incomingOrder) => {
+      if (!incomingOrder?._id) return;
+      const stage = incomingOrder.deliveryStage;
+      const assignedToMe = String(incomingOrder.assignedPartnerId) === partnerId;
+
+      if (!assignedToMe || !ACTIVE_STAGES.includes(stage)) {
+        setActiveOrders((prev) => prev.filter((o) => String(o._id) !== String(incomingOrder._id)));
+        return;
       }
-    });
 
-    socket.on('delivery:stage_updated', () => {
-      loadPartnerDashboard(partner._id);
-    });
+      setActiveOrders((prev) => {
+        const exists = prev.some((o) => String(o._id) === String(incomingOrder._id));
+        if (exists) {
+          return prev.map((o) =>
+            String(o._id) === String(incomingOrder._id) ? incomingOrder : o
+          );
+        }
+        return [incomingOrder, ...prev];
+      });
+    };
 
-    socket.on('delivery:notices_updated', () => {
-      loadPartnerDashboard(partner._id);
-    });
+    const handleConnect = () => {
+      setSocketConnected(true);
+      loadPartnerDashboard(partnerId);
+    };
+
+    const handleDisconnect = () => {
+      setSocketConnected(false);
+    };
+
+    const handleOrderAssigned = (payload) => {
+      if (String(payload?.partnerId) !== partnerId) return;
+      if (payload?.order) {
+        upsertActiveOrder(payload.order);
+      }
+      setTabIndex(0);
+      playAlarmChime(audioCtxRef);
+      loadPartnerDashboard(partnerId);
+    };
+
+    const handleOrdersUpdated = (updatedOrder) => {
+      if (!updatedOrder?._id) return;
+      if (String(updatedOrder.assignedPartnerId) === partnerId) {
+        upsertActiveOrder(updatedOrder);
+        if (updatedOrder.deliveryStage === 'Assigned') {
+          setTabIndex(0);
+          playAlarmChime(audioCtxRef);
+        }
+        if (updatedOrder.deliveryStage === 'Delivered') {
+          loadPartnerDashboard(partnerId);
+        }
+      } else {
+        setActiveOrders((prev) =>
+          prev.filter((o) => String(o._id) !== String(updatedOrder._id))
+        );
+      }
+    };
+
+    const handleStageUpdated = (payload) => {
+      if (payload?.order) {
+        handleOrdersUpdated(payload.order);
+      }
+      if (String(payload?.partner?._id) === partnerId) {
+        setPartner(payload.partner);
+        loadPartnerDashboard(partnerId);
+      }
+    };
+
+    const handlePartnersUpdated = (payload) => {
+      const updatedPartner = payload?.partner || payload;
+      if (updatedPartner?._id && String(updatedPartner._id) === partnerId) {
+        setPartner(updatedPartner);
+      }
+    };
+
+    const handleNoticesUpdated = () => {
+      loadPartnerDashboard(partnerId);
+    };
+
+    activeSocket.on('connect', handleConnect);
+    activeSocket.on('disconnect', handleDisconnect);
+    activeSocket.on('delivery:order_assigned', handleOrderAssigned);
+    activeSocket.on('orders:updated', handleOrdersUpdated);
+    activeSocket.on('order:updated', handleOrdersUpdated);
+    activeSocket.on('delivery:stage_updated', handleStageUpdated);
+    activeSocket.on('delivery:partners_updated', handlePartnersUpdated);
+    activeSocket.on('delivery:notices_updated', handleNoticesUpdated);
+
+    const fallbackTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadPartnerDashboard(partnerId);
+      }
+    }, 8000);
 
     return () => {
-      socket.disconnect();
+      clearInterval(fallbackTimer);
+      activeSocket.off('connect', handleConnect);
+      activeSocket.off('disconnect', handleDisconnect);
+      activeSocket.off('delivery:order_assigned', handleOrderAssigned);
+      activeSocket.off('orders:updated', handleOrdersUpdated);
+      activeSocket.off('order:updated', handleOrdersUpdated);
+      activeSocket.off('delivery:stage_updated', handleStageUpdated);
+      activeSocket.off('delivery:partners_updated', handlePartnersUpdated);
+      activeSocket.off('delivery:notices_updated', handleNoticesUpdated);
+      if (createdLocalSocket) {
+        activeSocket.disconnect();
+      }
     };
   }, [partner?._id, loadPartnerDashboard]);
 
@@ -213,15 +419,17 @@ export default function DeliveryPartnerDashboard() {
     setLoading(true);
     try {
       const res = await http.get(`/delivery-partners/by-phone/${loginPhone}`);
-      if (res?.success && res.partner) {
-        localStorage.setItem(PARTNER_STORAGE_KEY, res.partner.phone);
-        setPartner(res.partner);
-        await loadPartnerDashboard(res.partner._id);
+      const data = res?.data?.success ? res.data : res;
+      if (data?.success && data.partner) {
+        localStorage.setItem(PARTNER_STORAGE_KEY, data.partner.phone);
+        setPartner(data.partner);
+        await loadPartnerDashboard(data.partner._id);
       }
     } catch (err) {
       setBannerAlert(
         err?.response?.data?.message ||
-          'Number registered nahi mila. Neeche "New Partner Registration" karein.'
+          err?.message ||
+          'Number registered nahi mila. Neeche "New Registration" karein.'
       );
       setRegForm((p) => ({ ...p, phone: loginPhone }));
       setAuthMode('register');
@@ -236,13 +444,16 @@ export default function DeliveryPartnerDashboard() {
     setLoading(true);
     try {
       const res = await http.post('/delivery-partners/register', regForm);
-      if (res?.success && res.partner) {
-        localStorage.setItem(PARTNER_STORAGE_KEY, res.partner.phone);
-        setPartner(res.partner);
-        await loadPartnerDashboard(res.partner._id);
+      const data = res?.data?.success ? res.data : res;
+      if (data?.success && data.partner) {
+        localStorage.setItem(PARTNER_STORAGE_KEY, data.partner.phone);
+        setPartner(data.partner);
+        await loadPartnerDashboard(data.partner._id);
       }
     } catch (err) {
-      setBannerAlert(err?.response?.data?.message || 'Registration fail ho gayi.');
+      setBannerAlert(
+        err?.response?.data?.message || err?.message || 'Registration fail ho gayi.'
+      );
     } finally {
       setLoading(false);
     }
@@ -250,6 +461,16 @@ export default function DeliveryPartnerDashboard() {
 
   const handleToggleOnline = async (checked) => {
     if (!partner?._id) return;
+
+    // Rule: Jab tak saare active orders complete na ho jayein, rider offline nahi ja sakta
+    if (!checked && activeOrders.length > 0) {
+      setBannerAlert(
+        `Aapke paas abhi ${activeOrders.length} active order pending/running hai. Jab tak saare orders complete nahi ho jaate, aap OFFLINE nahi ja sakte.`
+      );
+      return;
+    }
+
+    setBannerAlert('');
     // Unlock browser audio on user gesture so incoming bell works reliably
     playAlarmChime(audioCtxRef);
 
@@ -257,28 +478,40 @@ export default function DeliveryPartnerDashboard() {
       const res = await http.patch(`/delivery-partners/${partner._id}/status`, {
         isOnline: checked,
       });
-      if (res?.success && res.partner) {
-        setPartner(res.partner);
+      const data = res?.data?.success ? res.data : res;
+      if (data?.success && data.partner) {
+        setPartner(data.partner);
+        if (checked) {
+          await loadPartnerDashboard(data.partner._id);
+        }
       }
     } catch (err) {
-      setBannerAlert(err?.response?.data?.message || 'Status update nahi ho paaya.');
+      setBannerAlert(
+        err?.response?.data?.message || err?.message || 'Status update nahi ho paaya.'
+      );
     }
   };
 
-  const handleStageUpdate = async (orderId, nextStage) => {
+  const handleStageUpdate = async (orderId, nextStage, extraBody = {}) => {
     if (!partner?._id) return;
     setActionLoadingId(orderId);
     setBannerAlert('');
     try {
       const res = await http.patch(
         `/delivery-partners/${partner._id}/orders/${orderId}/stage`,
-        { stage: nextStage }
+        { stage: nextStage, ...extraBody }
       );
-      if (res?.success) {
+      const data = res?.data?.success ? res.data : res;
+      if (data?.success) {
+        if (nextStage === 'Delivered') {
+          setQrModalOrder(null);
+        }
         await loadPartnerDashboard(partner._id);
       }
     } catch (err) {
-      setBannerAlert(err?.response?.data?.message || 'Order status update fail hua.');
+      setBannerAlert(
+        err?.response?.data?.message || err?.message || 'Order status update fail hua.'
+      );
     } finally {
       setActionLoadingId('');
     }
@@ -286,14 +519,16 @@ export default function DeliveryPartnerDashboard() {
 
   // Opens WhatsApp directly with pre-filled live location request message for customer
   const handleRequestCustomerLocationWhatsApp = (order) => {
-    const digits = String(order.customerPhone || '').replace(/\D/g, '').slice(-10);
+    const custPhone = getCustomerPhone(order);
+    const custName = getCustomerName(order);
+    const digits = String(custPhone).replace(/\D/g, '').slice(-10);
     if (digits.length !== 10) {
       setBannerAlert('Customer ka valid 10-digit WhatsApp number available nahi hai.');
       return;
     }
 
     const msg =
-      `Namaste ${order.customerName || 'Ji'}, main *Indori Night Tea* se aapka delivery partner (${partner?.name || 'Rider'}) bol raha hoon. ` +
+      `Namaste ${custName}, main *${storeBusinessName}* se aapka delivery partner (${partner?.name || 'Rider'}) bol raha hoon. ` +
       `Aapka Order *#${order.orderNumber || ''}* lekar aa raha hoon. ` +
       `Kripya apni *Current Live Location* WhatsApp par share kar dein taaki main jaldi pahunch sakoon.`;
 
@@ -302,11 +537,33 @@ export default function DeliveryPartnerDashboard() {
   };
 
   const handleLogout = () => {
+    if (hasIncompleteOrders) {
+      setBannerAlert(
+        `Aapke paas ${activeOrders.length} active order baaki hai. Pehle sabhi orders complete karein.`
+      );
+      setProfileOpen(false);
+      return;
+    }
     localStorage.removeItem(PARTNER_STORAGE_KEY);
     setPartner(null);
     setActiveOrders([]);
     setHistoryOrders([]);
   };
+
+  const activeQrUpiId = (merchantUpiId || partner?.upiId || '').trim();
+  const qrUpiUri = qrModalOrder
+    ? `upi://pay?pa=${encodeURIComponent(activeQrUpiId)}&pn=${encodeURIComponent(
+        storeBusinessName
+      )}&am=${encodeURIComponent(Number(qrModalOrder.totalAmount || 0))}&cu=INR&tn=${encodeURIComponent(
+        `Order #${qrModalOrder.orderNumber}`
+      )}`
+    : '';
+  const qrImageUrl =
+    qrModalOrder && activeQrUpiId
+      ? `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(
+          qrUpiUri
+        )}`
+      : '';
 
   // ==================== REGISTRATION / LOGIN SCREEN ====================
   if (!partner) {
@@ -339,7 +596,7 @@ export default function DeliveryPartnerDashboard() {
             </Avatar>
             <Box>
               <Typography variant="h6" fontWeight={800} sx={{ color: RIDER_THEME.ink }}>
-                Indori Night Tea — Rider Portal
+                {storeBusinessName} — Rider Portal
               </Typography>
               <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted }}>
                 Delivery Partner Login &amp; Onboarding
@@ -521,7 +778,7 @@ export default function DeliveryPartnerDashboard() {
   // ==================== MAIN RIDER DASHBOARD ====================
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: RIDER_THEME.canvas, pb: 5 }}>
-      {/* Top Header with Online/Offline Toggle, Profile & Emergency Call */}
+      {/* Top Header with Online/Offline Toggle, Live Socket Badge, Profile & Emergency Call */}
       <Paper
         elevation={0}
         sx={{
@@ -543,9 +800,19 @@ export default function DeliveryPartnerDashboard() {
                 {partner.name?.[0]?.toUpperCase() || 'R'}
               </Avatar>
               <Box>
-                <Typography variant="subtitle1" fontWeight={800} sx={{ color: RIDER_THEME.ink }}>
-                  {partner.name}
-                </Typography>
+                <Stack direction="row" spacing={1} alignItems="center">
+                  <Typography variant="subtitle1" fontWeight={800} sx={{ color: RIDER_THEME.ink }}>
+                    {partner.name}
+                  </Typography>
+                  <Chip
+                    size="small"
+                    icon={<Wifi size={12} />}
+                    label={socketConnected ? 'Live' : 'Syncing'}
+                    color={socketConnected ? 'success' : 'warning'}
+                    variant="outlined"
+                    sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
+                  />
+                </Stack>
                 <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted }}>
                   {partner.vehicleType} {partner.vehicleNumber ? `• ${partner.vehicleNumber}` : ''} •
                   Delivered: {partner.totalDeliveredCount || 0} | Earned: ₹{partner.totalEarnings || 0}
@@ -575,13 +842,18 @@ export default function DeliveryPartnerDashboard() {
                     />
                   }
                   label={
-                    <Typography
-                      variant="caption"
-                      fontWeight={800}
-                      sx={{ color: partner.isOnline ? '#166534' : '#991B1B' }}
-                    >
-                      {partner.isOnline ? 'ONLINE' : 'OFFLINE'}
-                    </Typography>
+                    <Stack direction="row" spacing={0.5} alignItems="center">
+                      <Typography
+                        variant="caption"
+                        fontWeight={800}
+                        sx={{ color: partner.isOnline ? '#166534' : '#991B1B' }}
+                      >
+                        {partner.isOnline ? 'ONLINE' : 'OFFLINE'}
+                      </Typography>
+                      {partner.isOnline && hasIncompleteOrders && (
+                        <Lock size={12} color="#166534" title="Active orders complete karne tak locked" />
+                      )}
+                    </Stack>
                   }
                 />
               </Paper>
@@ -642,13 +914,13 @@ export default function DeliveryPartnerDashboard() {
                     Naya Order Aaya Hai! (#{pendingIncomingOrder.orderNumber})
                   </Typography>
                   <Typography variant="body2" sx={{ color: '#92400E' }}>
-                    Customer: <strong>{pendingIncomingOrder.customerName}</strong> • Your Payout:{' '}
-                    <strong>₹{pendingIncomingOrder.riderPayout || 30}</strong>
+                    Customer: <strong>{getCustomerName(pendingIncomingOrder)}</strong> • Your
+                    Payout: <strong>₹{pendingIncomingOrder.riderPayout || 30}</strong>
                   </Typography>
                 </Box>
               </Stack>
 
-              <Stack direction="row" spacing={1}>
+              <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
                 <Button
                   size="small"
                   variant="outlined"
@@ -690,8 +962,20 @@ export default function DeliveryPartnerDashboard() {
           </Alert>
         )}
 
+        {partner.isOnline && hasIncompleteOrders && (
+          <Alert severity="warning" icon={<Lock size={18} />} sx={{ mb: 2, borderRadius: 2.5 }}>
+            <strong>Offline Lock Active:</strong> Aapke paas abhi{' '}
+            <strong>{activeOrders.length}</strong> active order hai. Jab tak saare orders complete
+            nahi ho jaate, aap OFFLINE nahi ja sakte.
+          </Alert>
+        )}
+
         {bannerAlert && (
-          <Alert severity="warning" sx={{ mb: 2, borderRadius: 2.5 }} onClose={() => setBannerAlert('')}>
+          <Alert
+            severity="error"
+            sx={{ mb: 2, borderRadius: 2.5 }}
+            onClose={() => setBannerAlert('')}
+          >
             {bannerAlert}
           </Alert>
         )}
@@ -761,13 +1045,19 @@ export default function DeliveryPartnerDashboard() {
                   Abhi koi active order assigned nahi hai
                 </Typography>
                 <Typography variant="body2" sx={{ color: RIDER_THEME.inkMuted, mt: 0.5 }}>
-                  Online rahein—admin assign karte hi bell bajegi aur poori order details yahan dikhengi.
+                  Online rahein—admin assign karte hi bell bajegi aur poori order details yahan
+                  bina refresh ke live aa jayengi.
                 </Typography>
               </Paper>
             ) : (
               activeOrders.map((order) => {
                 const stage = order.deliveryStage || 'Assigned';
                 const busy = actionLoadingId === order._id;
+                const custName = getCustomerName(order);
+                const custPhone = getCustomerPhone(order);
+                const custAddress = getCustomerAddress(order);
+                const custArea = getCustomerArea(order);
+                const codOrder = isCodOrder(order);
 
                 return (
                   <Paper
@@ -839,42 +1129,49 @@ export default function DeliveryPartnerDashboard() {
                         spacing={1.5}
                       >
                         <Box>
-                          <Typography variant="subtitle1" fontWeight={800} sx={{ color: RIDER_THEME.ink }}>
-                            {order.customerName}
+                          <Typography
+                            variant="subtitle1"
+                            fontWeight={800}
+                            sx={{ color: RIDER_THEME.ink }}
+                          >
+                            {custName}
                           </Typography>
                           <Typography variant="body2" sx={{ color: RIDER_THEME.inkMuted }}>
-                            Phone: <strong>{order.customerPhone}</strong>
+                            Phone: <strong>{custPhone || 'Not available'}</strong>
                           </Typography>
                           <Typography variant="body2" sx={{ color: RIDER_THEME.ink, mt: 0.4 }}>
-                            Address: {order.deliveryAddress}
-                            {order.area ? ` (${order.area})` : ''}
+                            Address: {custAddress}
+                            {custArea ? ` (${custArea})` : ''}
                           </Typography>
                           {order.cookingInstructions && (
-                            <Typography variant="caption" sx={{ color: RIDER_THEME.primary, fontWeight: 700 }}>
+                            <Typography
+                              variant="caption"
+                              sx={{ color: RIDER_THEME.primary, fontWeight: 700 }}
+                            >
                               Note: {order.cookingInstructions}
                             </Typography>
                           )}
                         </Box>
 
                         <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-                          {/* Direct Call Icon Button */}
-                          <Button
-                            size="small"
-                            variant="contained"
-                            component="a"
-                            href={`tel:${order.customerPhone}`}
-                            startIcon={<PhoneCall size={15} />}
-                            sx={{
-                              bgcolor: RIDER_THEME.primary,
-                              fontWeight: 800,
-                              borderRadius: 2,
-                              '&:hover': { bgcolor: RIDER_THEME.primaryHover },
-                            }}
-                          >
-                            Call Customer
-                          </Button>
+                          {custPhone && (
+                            <Button
+                              size="small"
+                              variant="contained"
+                              component="a"
+                              href={`tel:${custPhone}`}
+                              startIcon={<PhoneCall size={15} />}
+                              sx={{
+                                bgcolor: RIDER_THEME.primary,
+                                fontWeight: 800,
+                                borderRadius: 2,
+                                '&:hover': { bgcolor: RIDER_THEME.primaryHover },
+                              }}
+                            >
+                              Call Customer
+                            </Button>
+                          )}
 
-                          {/* Want Customer Live Location on WhatsApp */}
                           <Button
                             size="small"
                             variant="contained"
@@ -893,9 +1190,13 @@ export default function DeliveryPartnerDashboard() {
                       </Stack>
                     </Paper>
 
-                    {/* Order Items & Bill Collection Info */}
+                    {/* Order Items & COD Payment Collection Options (QR Code / Cash) */}
                     <Box sx={{ mb: 2 }}>
-                      <Typography variant="subtitle2" fontWeight={800} sx={{ color: RIDER_THEME.ink, mb: 0.75 }}>
+                      <Typography
+                        variant="subtitle2"
+                        fontWeight={800}
+                        sx={{ color: RIDER_THEME.ink, mb: 0.75 }}
+                      >
                         Order Items &amp; Payment Collection
                       </Typography>
                       <Stack spacing={0.5} sx={{ mb: 1 }}>
@@ -921,27 +1222,66 @@ export default function DeliveryPartnerDashboard() {
                         ))}
                       </Stack>
 
-                      <Alert
-                        severity={order.paymentMethod === 'COD' ? 'warning' : 'success'}
-                        sx={{ borderRadius: 2 }}
-                      >
-                        {order.paymentMethod === 'COD' ? (
-                          <>
-                            <strong>CASH ON DELIVERY (COD):</strong> Customer se{' '}
-                            <strong>₹{order.totalAmount}</strong> cash collect karein.
-                          </>
-                        ) : (
-                          <>
-                            <strong>ONLINE / UPI ORDER (₹{order.totalAmount}):</strong> Payment mode{' '}
-                            {order.paymentMethod} ({order.paymentStatus || 'Check with Admin'}).
-                          </>
-                        )}
-                      </Alert>
+                      {codOrder ? (
+                        <Paper
+                          elevation={0}
+                          sx={{
+                            p: 1.5,
+                            borderRadius: 2.5,
+                            bgcolor: '#FFFBEB',
+                            border: '1.5px solid #F59E0B',
+                          }}
+                        >
+                          <Stack
+                            direction={{ xs: 'column', sm: 'row' }}
+                            justifyContent="space-between"
+                            alignItems={{ xs: 'flex-start', sm: 'center' }}
+                            spacing={1}
+                          >
+                            <Box>
+                              <Typography variant="body2" fontWeight={800} sx={{ color: '#92400E' }}>
+                                CASH ON DELIVERY (COD) — Collect ₹{order.totalAmount}
+                              </Typography>
+                              <Typography variant="caption" sx={{ color: '#78350F' }}>
+                                Customer chahe toh UPI QR Code scan karke online pay kare ya Cash de.
+                              </Typography>
+                            </Box>
+
+                            <Button
+                              size="small"
+                              variant="contained"
+                              startIcon={<QrCode size={16} />}
+                              onClick={() => {
+                                setUpiCopied(false);
+                                setQrModalOrder(order);
+                              }}
+                              sx={{
+                                bgcolor: '#1D4ED8',
+                                fontWeight: 800,
+                                borderRadius: 2,
+                                flexShrink: 0,
+                                '&:hover': { bgcolor: '#1E40AF' },
+                              }}
+                            >
+                              Show UPI QR Code
+                            </Button>
+                          </Stack>
+                        </Paper>
+                      ) : (
+                        <Alert severity="success" sx={{ borderRadius: 2 }}>
+                          <strong>ONLINE / UPI ORDER (₹{order.totalAmount}):</strong> Payment mode{' '}
+                          {order.paymentMethod} ({order.paymentStatus || 'Check with Admin'}).
+                        </Alert>
+                      )}
                     </Box>
 
                     {/* Step-by-Step Delivery Action Buttons (Synced with Customer & Admin) */}
                     <Box>
-                      <Typography variant="caption" fontWeight={800} sx={{ color: RIDER_THEME.inkMuted, display: 'block', mb: 1 }}>
+                      <Typography
+                        variant="caption"
+                        fontWeight={800}
+                        sx={{ color: RIDER_THEME.inkMuted, display: 'block', mb: 1 }}
+                      >
                         Delivery Stage Actions (Customer &amp; Admin ko live dikhega)
                       </Typography>
 
@@ -1020,18 +1360,55 @@ export default function DeliveryPartnerDashboard() {
                           </Button>
                         )}
 
-                        {stage === 'ReachedCustomer' && (
-                          <Button
-                            variant="contained"
-                            color="success"
-                            startIcon={<Flag size={16} />}
-                            disabled={busy}
-                            onClick={() => handleStageUpdate(order._id, 'Delivered')}
-                            sx={{ fontWeight: 800, borderRadius: 2 }}
-                          >
-                            5. Mark Order Delivered
-                          </Button>
-                        )}
+                        {stage === 'ReachedCustomer' &&
+                          (codOrder ? (
+                            <>
+                              <Button
+                                variant="contained"
+                                color="success"
+                                startIcon={<Wallet size={16} />}
+                                disabled={busy}
+                                onClick={() =>
+                                  handleStageUpdate(order._id, 'Delivered', {
+                                    note: `Cash Collected (₹${order.totalAmount})`,
+                                    paymentCollectionMethod: 'CASH',
+                                  })
+                                }
+                                sx={{ fontWeight: 800, borderRadius: 2 }}
+                              >
+                                Cash Collected (₹{order.totalAmount}) &amp; Deliver
+                              </Button>
+
+                              <Button
+                                variant="contained"
+                                startIcon={<QrCode size={16} />}
+                                disabled={busy}
+                                onClick={() => {
+                                  setUpiCopied(false);
+                                  setQrModalOrder(order);
+                                }}
+                                sx={{
+                                  bgcolor: '#1D4ED8',
+                                  fontWeight: 800,
+                                  borderRadius: 2,
+                                  '&:hover': { bgcolor: '#1E40AF' },
+                                }}
+                              >
+                                Pay via UPI QR Code
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              variant="contained"
+                              color="success"
+                              startIcon={<Flag size={16} />}
+                              disabled={busy}
+                              onClick={() => handleStageUpdate(order._id, 'Delivered')}
+                              sx={{ fontWeight: 800, borderRadius: 2 }}
+                            >
+                              5. Mark Order Delivered
+                            </Button>
+                          ))}
                       </Stack>
                     </Box>
                   </Paper>
@@ -1071,7 +1448,12 @@ export default function DeliveryPartnerDashboard() {
                     border: `1px solid ${RIDER_THEME.border}`,
                   }}
                 >
-                  <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.75 }}>
+                  <Stack
+                    direction="row"
+                    justifyContent="space-between"
+                    alignItems="center"
+                    sx={{ mb: 0.75 }}
+                  >
                     <Stack direction="row" spacing={1} alignItems="center">
                       <Chip
                         size="small"
@@ -1138,10 +1520,10 @@ export default function DeliveryPartnerDashboard() {
                 >
                   <Box>
                     <Typography variant="subtitle2" fontWeight={800} sx={{ color: RIDER_THEME.ink }}>
-                      Order #{h.orderNumber} — {h.customerName}
+                      Order #{h.orderNumber} — {getCustomerName(h)}
                     </Typography>
                     <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted }}>
-                      {h.deliveryAddress} • Stage: {h.deliveryStage}
+                      {getCustomerAddress(h)} • Stage: {h.deliveryStage}
                     </Typography>
                   </Box>
                   <Chip
@@ -1155,6 +1537,114 @@ export default function DeliveryPartnerDashboard() {
           </Stack>
         )}
       </Box>
+
+      {/* COD UPI QR CODE PAYMENT DIALOG */}
+      <Dialog
+        open={Boolean(qrModalOrder)}
+        onClose={() => setQrModalOrder(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle sx={{ fontWeight: 800, color: RIDER_THEME.ink }}>
+          Scan &amp; Pay (UPI QR) — #{qrModalOrder?.orderNumber}
+        </DialogTitle>
+        <DialogContent dividers>
+          {qrModalOrder && (
+            <Stack spacing={1.75} alignItems="center">
+              <Chip
+                label={`Payable Amount: ₹${qrModalOrder.totalAmount}`}
+                sx={{
+                  bgcolor: '#DCFCE7',
+                  color: '#166534',
+                  fontWeight: 800,
+                  fontSize: '0.95rem',
+                  px: 1,
+                }}
+              />
+
+              {qrImageUrl ? (
+                <Paper
+                  variant="outlined"
+                  sx={{
+                    p: 1.5,
+                    borderRadius: 3,
+                    bgcolor: '#FFFFFF',
+                    border: `1.5px solid ${RIDER_THEME.border}`,
+                    textAlign: 'center',
+                  }}
+                >
+                  <Box
+                    component="img"
+                    src={qrImageUrl}
+                    alt="UPI Payment QR Code"
+                    sx={{ width: 220, height: 220, display: 'block', mx: 'auto' }}
+                  />
+                  <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted, mt: 0.75, display: 'block' }}>
+                    GPay / PhonePe / Paytm se scan karein
+                  </Typography>
+                </Paper>
+              ) : (
+                <Alert severity="warning" sx={{ width: '100%' }}>
+                  Store UPI ID set nahi hai. Neeche valid UPI ID daalein QR generate karne ke liye.
+                </Alert>
+              )}
+
+              <Stack direction="row" spacing={1} sx={{ width: '100%' }} alignItems="center">
+                <TextField
+                  fullWidth
+                  size="small"
+                  label="Merchant / Store UPI ID"
+                  placeholder="merchant@upi"
+                  value={merchantUpiId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setMerchantUpiId(val);
+                    localStorage.setItem(STORE_UPI_STORAGE_KEY, val);
+                  }}
+                />
+                {activeQrUpiId && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    startIcon={<Copy size={14} />}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(activeQrUpiId);
+                      setUpiCopied(true);
+                    }}
+                    sx={{ whiteSpace: 'nowrap', fontWeight: 700 }}
+                  >
+                    {upiCopied ? 'Copied' : 'Copy'}
+                  </Button>
+                )}
+              </Stack>
+
+              <Alert severity="info" sx={{ width: '100%', fontSize: '0.8rem' }}>
+                Customer ke payment karne ke baad payment screenshot/confirmation check karke neeche button dabayein.
+              </Alert>
+            </Stack>
+          )}
+        </DialogContent>
+        <DialogActions sx={{ p: 2, flexWrap: 'wrap', gap: 1 }}>
+          <Button onClick={() => setQrModalOrder(null)}>Close</Button>
+          {qrModalOrder && (
+            <Button
+              variant="contained"
+              color="success"
+              disabled={actionLoadingId === qrModalOrder._id}
+              startIcon={<CheckCircle2 size={16} />}
+              onClick={() =>
+                handleStageUpdate(qrModalOrder._id, 'Delivered', {
+                  note: `Online Payment Received via UPI QR (₹${qrModalOrder.totalAmount})`,
+                  paymentCollectionMethod: 'UPI_QR',
+                })
+              }
+              sx={{ fontWeight: 800 }}
+            >
+              Online Payment Received &amp; Deliver
+            </Button>
+          )}
+        </DialogActions>
+      </Dialog>
 
       {/* VIEW PROFILE DIALOG */}
       <Dialog open={profileOpen} onClose={() => setProfileOpen(false)} maxWidth="xs" fullWidth>
@@ -1191,9 +1681,10 @@ export default function DeliveryPartnerDashboard() {
           <Button
             color="error"
             startIcon={<LogOut size={15} />}
+            disabled={hasIncompleteOrders}
             onClick={handleLogout}
           >
-            Logout
+            {hasIncompleteOrders ? 'Complete Orders to Logout' : 'Logout'}
           </Button>
           <Button onClick={() => setProfileOpen(false)} sx={{ fontWeight: 800 }}>
             Close

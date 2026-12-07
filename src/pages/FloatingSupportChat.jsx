@@ -11,17 +11,13 @@ import {
   Alert,
   CircularProgress,
   Fade,
+  Badge,
 } from '@mui/material';
-import {
-  MessageCircle,
-  X,
-  Send,
-  RotateCcw,
-  Coffee,
-} from 'lucide-react';
-import { socket as defaultSocket } from '../services/api';
+import { MessageCircle, X, Send, RotateCcw, Coffee } from 'lucide-react';
+import * as apiService from '../services/api';
 
 const TICKET_STORAGE_KEY = 'active_support_ticket_id';
+const CUSTOMER_PROFILE_STORAGE_KEY = 'ck_customer_profile_v1';
 
 const THEME = {
   cream: '#FDF8F2',
@@ -51,6 +47,20 @@ function resolveApiBaseUrl(explicitUrl) {
   return String(raw).replace(/\/+$/, '');
 }
 
+function loadPrefilledProfile() {
+  try {
+    const saved = localStorage.getItem(CUSTOMER_PROFILE_STORAGE_KEY);
+    if (!saved) return { customerName: '', phone: '' };
+    const parsed = JSON.parse(saved);
+    return {
+      customerName: parsed.name || '',
+      phone: parsed.phone || '',
+    };
+  } catch {
+    return { customerName: '', phone: '' };
+  }
+}
+
 function normalizeTicketPayload(data) {
   if (!data) return null;
   if (data.ticket && typeof data.ticket === 'object') {
@@ -59,13 +69,35 @@ function normalizeTicketPayload(data) {
       messages: Array.isArray(data.ticket.messages) ? data.ticket.messages : [],
     };
   }
-  if (data.ticketId) {
+  if (data.ticketId && Array.isArray(data.messages)) {
     return {
       ...data,
-      messages: Array.isArray(data.messages) ? data.messages : [],
+      messages: data.messages,
     };
   }
   return null;
+}
+
+function appendUniqueMessage(existingList, newMsg) {
+  if (!newMsg) return existingList;
+  const list = Array.isArray(existingList) ? existingList : [];
+  const msgId = newMsg._id || newMsg.id;
+  if (msgId && list.some((m) => (m._id || m.id) === msgId)) {
+    return list;
+  }
+  if (
+    list.some(
+      (m) =>
+        m.text === newMsg.text &&
+        m.senderType === newMsg.senderType &&
+        m.createdAt &&
+        newMsg.createdAt &&
+        Math.abs(new Date(m.createdAt).getTime() - new Date(newMsg.createdAt).getTime()) < 2000
+    )
+  ) {
+    return list;
+  }
+  return [...list, newMsg];
 }
 
 function formatMsgTime(ts) {
@@ -81,11 +113,14 @@ export default function FloatingSupportChat({
   apiBaseUrl,
   socket: externalSocket,
   brandName = 'Chai Tapri Help',
+  bottomOffset,
 }) {
   const baseUrl = resolveApiBaseUrl(apiBaseUrl);
-  const activeSocket = externalSocket || defaultSocket;
+  const activeSocket = externalSocket || apiService.socket;
+  const connectSocketFn = apiService.connectSocket;
 
   const [isOpen, setIsOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [ticket, setTicket] = useState(() => {
     try {
       const savedId = localStorage.getItem(TICKET_STORAGE_KEY);
@@ -95,11 +130,14 @@ export default function FloatingSupportChat({
     }
   });
 
-  const [form, setForm] = useState({
-    customerName: '',
-    phone: '',
-    trackingId: '',
-    message: '',
+  const [form, setForm] = useState(() => {
+    const prefill = loadPrefilledProfile();
+    return {
+      customerName: prefill.customerName,
+      phone: prefill.phone,
+      trackingId: '',
+      message: '',
+    };
   });
   const [replyText, setReplyText] = useState('');
   const [startingChat, setStartingChat] = useState(false);
@@ -108,12 +146,20 @@ export default function FloatingSupportChat({
   const [error, setError] = useState('');
 
   const messagesEndRef = useRef(null);
+  const isOpenRef = useRef(isOpen);
   const currentTicketId = ticket?.ticketId || '';
 
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+    if (isOpen) {
+      setUnreadCount(0);
+    }
+  }, [isOpen]);
+
   const fetchTicketById = useCallback(
-    async (ticketId) => {
+    async (ticketId, silent = false) => {
       if (!ticketId) return;
-      setFetchingTicket(true);
+      if (!silent) setFetchingTicket(true);
       setError('');
       try {
         const res = await fetch(`${baseUrl}/support/tickets/${encodeURIComponent(ticketId)}`);
@@ -134,9 +180,9 @@ export default function FloatingSupportChat({
           setTicket(normalized);
         }
       } catch {
-        // silent retry on next open
+        // silent retry on next poll/open
       } finally {
-        setFetchingTicket(false);
+        if (!silent) setFetchingTicket(false);
       }
     },
     [baseUrl]
@@ -144,14 +190,23 @@ export default function FloatingSupportChat({
 
   useEffect(() => {
     if (isOpen && currentTicketId) {
-      fetchTicketById(currentTicketId);
+      fetchTicketById(currentTicketId, false);
     }
   }, [isOpen, currentTicketId, fetchTicketById]);
 
   useEffect(() => {
-    if (!activeSocket || !currentTicketId) return;
+    if (!currentTicketId) return;
+
+    if (activeSocket) {
+      try {
+        connectSocketFn?.();
+      } catch {
+        // ignore connect helper error
+      }
+    }
 
     const joinTicketRoom = () => {
+      if (!activeSocket) return;
       try {
         if (activeSocket.connected) {
           activeSocket.emit('support:join_ticket', { ticketId: currentTicketId });
@@ -163,51 +218,69 @@ export default function FloatingSupportChat({
     };
 
     joinTicketRoom();
-    activeSocket.on('connect', joinTicketRoom);
+    activeSocket?.on('connect', joinTicketRoom);
 
     const handleUpdate = (payload) => {
+      if (!payload) return;
       const incomingTicket = normalizeTicketPayload(payload);
       const incomingId =
         incomingTicket?.ticketId || payload?.ticketId || payload?.ticket?.ticketId || '';
 
       if (!incomingId || incomingId !== currentTicketId) return;
 
-      if (incomingTicket) {
+      if (payload?.message && !isOpenRef.current && payload.message.senderType !== 'user') {
+        setUnreadCount((c) => c + 1);
+      }
+
+      if (incomingTicket && incomingTicket.messages.length > 0) {
         setTicket((prev) => ({
           ...(prev || {}),
           ...incomingTicket,
-          messages:
-            Array.isArray(incomingTicket.messages) && incomingTicket.messages.length > 0
-              ? incomingTicket.messages
-              : prev?.messages || [],
+          messages: incomingTicket.messages,
         }));
       } else if (payload?.message) {
         setTicket((prev) => {
           if (!prev) return prev;
-          const existing = Array.isArray(prev.messages) ? prev.messages : [];
-          const msgId = payload.message._id || payload.message.id;
-          if (msgId && existing.some((m) => (m._id || m.id) === msgId)) {
-            return prev;
-          }
           return {
             ...prev,
-            messages: [...existing, payload.message],
+            ...(payload.ticketMeta || {}),
+            assignedAgent: payload.assignedAgent || prev.assignedAgent,
+            status: payload.status || prev.status,
+            messages: appendUniqueMessage(prev.messages, payload.message),
           };
         });
+      } else if (payload?.assignedAgent || payload?.status) {
+        setTicket((prev) =>
+          prev
+            ? {
+                ...prev,
+                assignedAgent: payload.assignedAgent || prev.assignedAgent,
+                status: payload.status || prev.status,
+              }
+            : prev
+        );
       }
     };
 
-    activeSocket.on('support:new_message', handleUpdate);
-    activeSocket.on('support:agent_assigned', handleUpdate);
-    activeSocket.on('support:ticket_updated', handleUpdate);
+    activeSocket?.on('support:new_message', handleUpdate);
+    activeSocket?.on('support:agent_assigned', handleUpdate);
+    activeSocket?.on('support:ticket_updated', handleUpdate);
+
+    // Safety poll while chat window is open
+    const pollTimer = setInterval(() => {
+      if (isOpenRef.current && document.visibilityState === 'visible') {
+        fetchTicketById(currentTicketId, true);
+      }
+    }, 6000);
 
     return () => {
-      activeSocket.off('connect', joinTicketRoom);
-      activeSocket.off('support:new_message', handleUpdate);
-      activeSocket.off('support:agent_assigned', handleUpdate);
-      activeSocket.off('support:ticket_updated', handleUpdate);
+      clearInterval(pollTimer);
+      activeSocket?.off('connect', joinTicketRoom);
+      activeSocket?.off('support:new_message', handleUpdate);
+      activeSocket?.off('support:agent_assigned', handleUpdate);
+      activeSocket?.off('support:ticket_updated', handleUpdate);
     };
-  }, [activeSocket, currentTicketId]);
+  }, [activeSocket, connectSocketFn, currentTicketId, fetchTicketById]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -302,16 +375,13 @@ export default function FloatingSupportChat({
       } else {
         setTicket((prev) => ({
           ...(prev || {}),
-          messages: [
-            ...(prev?.messages || []),
-            {
-              _id: `msg-${Date.now()}`,
-              senderType: 'user',
-              senderName: ticket?.customerName || form.customerName || 'Customer',
-              text: cleanText,
-              createdAt: new Date().toISOString(),
-            },
-          ],
+          messages: appendUniqueMessage(prev?.messages, {
+            _id: `msg-${Date.now()}`,
+            senderType: 'user',
+            senderName: ticket?.customerName || form.customerName || 'Customer',
+            text: cleanText,
+            createdAt: new Date().toISOString(),
+          }),
         }));
       }
       setReplyText('');
@@ -334,6 +404,7 @@ export default function FloatingSupportChat({
       // ignore storage error
     }
     setTicket(null);
+    setUnreadCount(0);
     setError('');
     setReplyText('');
     setForm((prev) => ({ ...prev, message: '' }));
@@ -346,13 +417,13 @@ export default function FloatingSupportChat({
     '& .MuiOutlinedInput-root': {
       bgcolor: THEME.white,
       borderRadius: 2.25,
-      fontSize: '0.84rem',
+      fontSize: { xs: '16px', sm: '0.84rem' }, // 16px on mobile prevents iOS Safari auto-zoom
       '& fieldset': { borderColor: THEME.border },
       '&:hover fieldset': { borderColor: THEME.amber },
       '&.Mui-focused fieldset': { borderColor: THEME.terracotta },
     },
     '& .MuiInputLabel-root': {
-      fontSize: '0.82rem',
+      fontSize: { xs: '0.88rem', sm: '0.82rem' },
       color: THEME.muted,
       '&.Mui-focused': { color: THEME.terracotta },
     },
@@ -362,42 +433,51 @@ export default function FloatingSupportChat({
     <Box
       sx={{
         position: 'fixed',
-        bottom: { xs: 16, sm: 24 },
-        right: { xs: 16, sm: 24 },
-        zIndex: 9999,
+        bottom: bottomOffset || {
+          xs: 'calc(14px + env(safe-area-inset-bottom, 0px))',
+          sm: 24,
+        },
+        right: { xs: 12, sm: 24 },
+        left: { xs: 12, sm: 'auto' },
+        zIndex: 1250,
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'flex-end',
+        pointerEvents: 'none',
       }}
     >
       <Fade in={isOpen} unmountOnExit timeout={180}>
         <Paper
           elevation={8}
           sx={{
-            width: { xs: 'calc(100vw - 32px)', sm: 360 },
-            maxHeight: 520,
-            mb: 1.5,
-            borderRadius: 3.5,
+            pointerEvents: 'auto',
+            width: { xs: '100%', sm: 370, md: 385 },
+            maxWidth: '100%',
+            height: { xs: 'min(74dvh, 520px)', sm: 'min(78dvh, 540px)' },
+            maxHeight: 'calc(100dvh - 88px)',
+            mb: 1.25,
+            borderRadius: { xs: 3, sm: 3.5 },
             overflow: 'hidden',
             display: 'flex',
             flexDirection: 'column',
             bgcolor: THEME.cream,
             color: THEME.espresso,
             border: `1px solid ${THEME.border}`,
-            boxShadow: '0 16px 36px rgba(41, 21, 10, 0.16)',
+            boxShadow: '0 16px 36px rgba(41, 21, 10, 0.18)',
           }}
         >
           {/* Minimal, Clean Kulhad Header */}
           <Box
             sx={{
-              px: 2,
-              py: 1.5,
+              px: { xs: 1.75, sm: 2 },
+              py: 1.35,
               bgcolor: THEME.espresso,
               color: THEME.white,
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
               borderBottom: `2px solid ${THEME.amber}`,
+              flexShrink: 0,
             }}
           >
             <Stack direction="row" spacing={1.25} alignItems="center" sx={{ minWidth: 0 }}>
@@ -480,7 +560,7 @@ export default function FloatingSupportChat({
             <Alert
               severity="error"
               onClose={() => setError('')}
-              sx={{ borderRadius: 0, py: 0.4, fontSize: '0.76rem' }}
+              sx={{ borderRadius: 0, py: 0.4, fontSize: '0.76rem', flexShrink: 0 }}
             >
               {error}
             </Alert>
@@ -491,11 +571,14 @@ export default function FloatingSupportChat({
               component="form"
               onSubmit={startChat}
               sx={{
-                p: 2,
+                p: { xs: 1.75, sm: 2 },
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 1.35,
+                gap: 1.25,
+                flex: 1,
+                minHeight: 0,
                 overflowY: 'auto',
+                WebkitOverflowScrolling: 'touch',
               }}
             >
               <Box>
@@ -559,7 +642,7 @@ export default function FloatingSupportChat({
               <TextField
                 required
                 multiline
-                rows={2.2}
+                rows={2}
                 size="small"
                 fullWidth
                 label="Message"
@@ -578,14 +661,15 @@ export default function FloatingSupportChat({
                 }
                 sx={{
                   mt: 0.25,
-                  py: 1.05,
+                  py: 1.1,
                   borderRadius: 2.25,
                   fontWeight: 700,
-                  fontSize: '0.84rem',
+                  fontSize: '0.88rem',
                   textTransform: 'none',
                   bgcolor: THEME.terracotta,
                   color: THEME.white,
                   boxShadow: 'none',
+                  flexShrink: 0,
                   '&:hover': { bgcolor: THEME.terracottaDark, boxShadow: 'none' },
                 }}
               >
@@ -597,13 +681,14 @@ export default function FloatingSupportChat({
               <Box
                 sx={{
                   flex: 1,
+                  minHeight: 0,
                   overflowY: 'auto',
-                  px: 1.75,
+                  WebkitOverflowScrolling: 'touch',
+                  px: { xs: 1.5, sm: 1.75 },
                   py: 1.5,
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 1,
-                  minHeight: 260,
                 }}
               >
                 {fetchingTicket && messagesList.length === 0 ? (
@@ -655,7 +740,7 @@ export default function FloatingSupportChat({
                         key={msgKey}
                         sx={{
                           alignSelf: isUser ? 'flex-end' : 'flex-start',
-                          maxWidth: '82%',
+                          maxWidth: { xs: '86%', sm: '82%' },
                           px: 1.5,
                           py: 0.95,
                           borderRadius: isUser ? '14px 14px 4px 14px' : '14px 14px 14px 4px',
@@ -678,7 +763,12 @@ export default function FloatingSupportChat({
                         </Typography>
                         <Typography
                           variant="body2"
-                          sx={{ fontSize: '0.82rem', lineHeight: 1.4, wordBreak: 'break-word' }}
+                          sx={{
+                            fontSize: '0.84rem',
+                            lineHeight: 1.4,
+                            wordBreak: 'break-word',
+                            whiteSpace: 'pre-wrap',
+                          }}
                         >
                           {m.text}
                         </Typography>
@@ -713,6 +803,7 @@ export default function FloatingSupportChat({
                   p: 1.25,
                   bgcolor: THEME.white,
                   borderTop: `1px solid ${THEME.border}`,
+                  flexShrink: 0,
                 }}
               >
                 <TextField
@@ -732,8 +823,9 @@ export default function FloatingSupportChat({
                     bgcolor: THEME.terracotta,
                     color: THEME.white,
                     borderRadius: 2.25,
-                    width: 38,
-                    height: 38,
+                    width: 40,
+                    height: 40,
+                    flexShrink: 0,
                     '&:hover': { bgcolor: THEME.terracottaDark },
                     '&.Mui-disabled': {
                       bgcolor: THEME.warm,
@@ -753,29 +845,36 @@ export default function FloatingSupportChat({
         </Paper>
       </Fade>
 
-      <Button
-        type="button"
-        variant="contained"
-        onClick={() => setIsOpen((prev) => !prev)}
-        startIcon={isOpen ? <X size={17} /> : <MessageCircle size={17} />}
-        sx={{
-          borderRadius: 999,
-          px: 2,
-          py: 1.1,
-          fontWeight: 700,
-          fontSize: '0.84rem',
-          textTransform: 'none',
-          bgcolor: THEME.terracotta,
-          color: THEME.white,
-          boxShadow: '0 8px 20px rgba(41, 21, 10, 0.2)',
-          '&:hover': {
-            bgcolor: THEME.terracottaDark,
-            boxShadow: '0 10px 24px rgba(41, 21, 10, 0.25)',
-          },
-        }}
+      <Badge
+        badgeContent={unreadCount}
+        color="error"
+        overlap="circular"
+        sx={{ pointerEvents: 'auto' }}
       >
-        {isOpen ? 'Close' : 'Support'}
-      </Button>
+        <Button
+          type="button"
+          variant="contained"
+          onClick={() => setIsOpen((prev) => !prev)}
+          startIcon={isOpen ? <X size={17} /> : <MessageCircle size={17} />}
+          sx={{
+            borderRadius: 999,
+            px: { xs: 1.75, sm: 2.1 },
+            py: { xs: 1, sm: 1.1 },
+            fontWeight: 700,
+            fontSize: '0.84rem',
+            textTransform: 'none',
+            bgcolor: THEME.terracotta,
+            color: THEME.white,
+            boxShadow: '0 8px 20px rgba(41, 21, 10, 0.22)',
+            '&:hover': {
+              bgcolor: THEME.terracottaDark,
+              boxShadow: '0 10px 24px rgba(41, 21, 10, 0.28)',
+            },
+          }}
+        >
+          {isOpen ? 'Close' : 'Support'}
+        </Button>
+      </Badge>
     </Box>
   );
 }

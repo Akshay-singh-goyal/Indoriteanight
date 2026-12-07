@@ -4,4 +4,4 @@ Disallow: /admin
 Disallow: /kitchen
 Disallow: /api/
 
-Sitemap: https://your-domain.com/sitemap.xml
+Sitemap: https://indoriteanight.vercel.app/sitemap.xml

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Box,
@@ -92,7 +92,6 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import { exportRowsToCsv, exportPrintablePdf } from '../utils/exportReports';
 import AdminSupportChatPanel from './AdminSupportChatPanel';
 
-
 const DRAWER_WIDTH = 264;
 
 const ORDER_SOURCES = ['Own Website', 'Zomato', 'Swiggy', 'Manual/POS Orders'];
@@ -178,6 +177,48 @@ function canAccessTab(role, tabKey, userPermissions = []) {
   return false;
 }
 
+function isDeliveryRole(role) {
+  const r = normalizeRoleKey(role);
+  return r.includes('delivery') || r.includes('rider') || r.includes('driver');
+}
+
+function getPartnerOnlineState(partner) {
+  if (!partner) return { isOnline: false, label: 'Offline' };
+  if (
+    partner.isOnline === true ||
+    partner.online === true ||
+    String(partner.availability || '').toLowerCase() === 'online' ||
+    String(partner.status || '').toLowerCase() === 'online'
+  ) {
+    return { isOnline: true, label: 'Online' };
+  }
+  if (
+    partner.isOnline === false ||
+    partner.online === false ||
+    String(partner.availability || '').toLowerCase() === 'offline' ||
+    String(partner.status || '').toLowerCase() === 'offline'
+  ) {
+    return { isOnline: false, label: 'Offline' };
+  }
+  if (partner.isActive !== false) {
+    return { isOnline: true, label: 'Online / Available' };
+  }
+  return { isOnline: false, label: 'Offline' };
+}
+
+function isOrderDeliveryRejected(order) {
+  if (!order?.delivery) return false;
+  const st = String(
+    order.delivery.status ||
+      order.delivery.partnerResponse ||
+      order.delivery.assignmentStatus ||
+      ''
+  )
+    .trim()
+    .toLowerCase();
+  return st === 'rejected' || st === 'declined' || order.delivery.rejected === true;
+}
+
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: DashboardIcon },
   { id: 'orders', label: 'Live Orders', icon: OrdersIcon },
@@ -195,7 +236,7 @@ const NAV_ITEMS = [
   { id: 'integrations', label: 'Platform Integrations', icon: IntegrationsIcon },
   { id: 'notifications', label: 'Notifications', icon: NotificationsIcon },
   { id: 'settings', label: 'Settings', icon: SettingsIcon },
- { id: 'support', label: 'Support Chat', icon: MessageSquare },
+  { id: 'support', label: 'Support Chat', icon: MessageSquare },
 ];
 
 export default function AdminDashboardPanel({ adminUser, onLogout }) {
@@ -222,6 +263,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
   const [purchases, setPurchases] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [employees, setEmployees] = useState([]);
+  const [liveDeliveryPartners, setLiveDeliveryPartners] = useState([]);
   const [attendance, setAttendance] = useState([]);
   const [activityLogs, setActivityLogs] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
@@ -266,10 +308,14 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     open: false,
     order: null,
     mode: 'Self Delivery',
+    partnerId: '',
     partnerName: '',
     partnerPhone: '',
     deliveryCharge: 35,
+    rejectionInfo: '',
   });
+  const [autoReassignOnReject, setAutoReassignOnReject] = useState(true);
+  const [rejectedRidersByOrder, setRejectedRidersByOrder] = useState({});
 
   // Product / Category modal & bulk price state
   const [productModal, setProductModal] = useState({
@@ -387,6 +433,81 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     return ROLES.filter((r) => (isSuperAdminRole(r) ? canAssignSuper : true));
   }, [effectiveRole]);
 
+  // Combined list of Delivery Partners (from dedicated delivery partners endpoint + Delivery Staff in employees)
+  const deliveryPartners = useMemo(() => {
+    const map = new Map();
+
+    (employees || [])
+      .filter((emp) => isDeliveryRole(emp.role))
+      .forEach((emp) => {
+        const key = String(emp._id || emp.phone || emp.name);
+        map.set(key, {
+          ...emp,
+          id: emp._id || key,
+          name: emp.name || 'Delivery Rider',
+          phone: emp.phone || '',
+          shift: emp.shift || 'Night',
+        });
+      });
+
+    (liveDeliveryPartners || []).forEach((p) => {
+      const pid = String(p._id || p.id || p.partnerId || '');
+      const cleanPhone = String(p.phone || '').replace(/\D/g, '');
+      let existingKey = pid && map.has(pid) ? pid : '';
+      if (!existingKey && cleanPhone) {
+        for (const [k, v] of map.entries()) {
+          if (String(v.phone || '').replace(/\D/g, '') === cleanPhone) {
+            existingKey = k;
+            break;
+          }
+        }
+      }
+      const key = existingKey || pid || p.phone || p.name;
+      const prev = map.get(key) || {};
+      map.set(key, {
+        ...prev,
+        ...p,
+        id: p._id || p.id || p.partnerId || prev._id || key,
+        name: p.name || prev.name || 'Delivery Rider',
+        phone: p.phone || prev.phone || '',
+      });
+    });
+
+    return Array.from(map.values()).sort((a, b) => {
+      const aOnline = getPartnerOnlineState(a).isOnline ? 1 : 0;
+      const bOnline = getPartnerOnlineState(b).isOnline ? 1 : 0;
+      return bOnline - aOnline;
+    });
+  }, [employees, liveDeliveryPartners]);
+
+  const onlineDeliveryPartners = useMemo(
+    () => deliveryPartners.filter((p) => getPartnerOnlineState(p).isOnline),
+    [deliveryPartners]
+  );
+
+  // Refs for latest state inside socket listeners
+  const deliveryPartnersRef = useRef(deliveryPartners);
+  const rejectedRidersByOrderRef = useRef(rejectedRidersByOrder);
+  const autoReassignOnRejectRef = useRef(autoReassignOnReject);
+  const ordersRef = useRef(orders);
+  const handledRejectionKeysRef = useRef(new Set());
+
+  useEffect(() => {
+    deliveryPartnersRef.current = deliveryPartners;
+  }, [deliveryPartners]);
+
+  useEffect(() => {
+    rejectedRidersByOrderRef.current = rejectedRidersByOrder;
+  }, [rejectedRidersByOrder]);
+
+  useEffect(() => {
+    autoReassignOnRejectRef.current = autoReassignOnReject;
+  }, [autoReassignOnReject]);
+
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
+
   useEffect(() => {
     const timer = setInterval(() => setNowTick(Date.now()), 15000);
     return () => clearInterval(timer);
@@ -410,6 +531,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           invRes,
           custRes,
           staffRes,
+          deliveryPartnersRes,
           suppRes,
           coupRes,
           finRes,
@@ -424,6 +546,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           erpApi?.getInventory?.().catch(() => null),
           erpApi?.getCustomers?.().catch(() => null),
           erpApi?.getStaff?.().catch(() => null),
+          erpApi?.getDeliveryPartners?.().catch(() => null),
           erpApi?.getSuppliers?.().catch(() => null),
           erpApi?.getCoupons?.().catch(() => null),
           erpApi?.getFinance?.(rangeParams).catch(() => null),
@@ -449,6 +572,12 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           setEmployees(staffRes.employees || []);
           setAttendance(staffRes.attendance || []);
           setActivityLogs(staffRes.activityLogs || []);
+        }
+        if (deliveryPartnersRes) {
+          const list = Array.isArray(deliveryPartnersRes)
+            ? deliveryPartnersRes
+            : deliveryPartnersRes.partners || deliveryPartnersRes.riders || [];
+          if (Array.isArray(list)) setLiveDeliveryPartners(list);
         }
         if (suppRes?.suppliers) setSuppliers(suppRes.suppliers);
         if (coupRes?.coupons) setCoupons(coupRes.coupons);
@@ -476,6 +605,146 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     fetchAllData(false);
   }, [fetchAllData]);
 
+  const openDeliveryAssignModal = useCallback((ord, rejectionInfo = '') => {
+    if (!ord) return;
+    const prevRejected = [
+      ...(rejectedRidersByOrderRef.current[ord._id] || []),
+      ...(Array.isArray(ord.delivery?.rejectedPartners) ? ord.delivery.rejectedPartners : []),
+      ...(isOrderDeliveryRejected(ord) && ord.delivery?.partnerName
+        ? [
+            {
+              id: String(ord.delivery?.partnerId || ''),
+              name: ord.delivery?.partnerName || '',
+              phone: ord.delivery?.partnerPhone || '',
+            },
+          ]
+        : []),
+    ];
+
+    const nextCandidate = deliveryPartnersRef.current.find((p) => {
+      const online = getPartnerOnlineState(p).isOnline;
+      const pKey = String(p.id || p._id || '');
+      const alreadyRejected = prevRejected.some(
+        (r) =>
+          (r.id && pKey && r.id === pKey) ||
+          (r.phone && p.phone && r.phone === p.phone) ||
+          (r.name && p.name && r.name.toLowerCase() === p.name.toLowerCase())
+      );
+      return online && !alreadyRejected;
+    });
+
+    setDeliveryModal({
+      open: true,
+      order: ord,
+      mode: ord.delivery?.mode || 'Self Delivery',
+      partnerId: rejectionInfo
+        ? nextCandidate?.id || ''
+        : ord.delivery?.partnerId || nextCandidate?.id || '',
+      partnerName: rejectionInfo
+        ? nextCandidate?.name || ''
+        : ord.delivery?.partnerName || nextCandidate?.name || '',
+      partnerPhone: rejectionInfo
+        ? nextCandidate?.phone || ''
+        : ord.delivery?.partnerPhone || nextCandidate?.phone || '',
+      deliveryCharge: ord.deliveryFee || 35,
+      rejectionInfo,
+    });
+  }, []);
+
+  const handleDeliveryRejectedFallback = useCallback(
+    async (ord, rejectedPartnerName, rejectedPartnerPhone, rejectedPartnerId, reason) => {
+      if (!ord?._id) return;
+
+      const rejectionKey = `${ord._id}::${rejectedPartnerId || rejectedPartnerName || 'rider'}::${
+        ord.delivery?.rejectedAt || ord.updatedAt || reason || ''
+      }`;
+      if (handledRejectionKeysRef.current.has(rejectionKey)) return;
+      handledRejectionKeysRef.current.add(rejectionKey);
+
+      const currentRejected = rejectedRidersByOrderRef.current[ord._id] || [];
+      const updatedRejectedForOrder = [
+        ...currentRejected,
+        {
+          id: rejectedPartnerId ? String(rejectedPartnerId) : '',
+          name: rejectedPartnerName || ord.delivery?.partnerName || 'Previous Rider',
+          phone: rejectedPartnerPhone || ord.delivery?.partnerPhone || '',
+          reason: reason || 'Delivery partner rejected order',
+        },
+      ];
+
+      setRejectedRidersByOrder((prev) => ({
+        ...prev,
+        [ord._id]: updatedRejectedForOrder,
+      }));
+
+      if (soundEnabled && typeof playOrderAlertSound === 'function') {
+        playOrderAlertSound('warning');
+      }
+
+      const nextOnlinePartner = deliveryPartnersRef.current.find((p) => {
+        const online = getPartnerOnlineState(p).isOnline;
+        if (!online) return false;
+        const pId = String(p.id || p._id || '');
+        const pPhone = String(p.phone || '');
+        const pName = String(p.name || '').toLowerCase();
+        return !updatedRejectedForOrder.some(
+          (rej) =>
+            (rej.id && pId && rej.id === pId) ||
+            (rej.phone && pPhone && rej.phone === pPhone) ||
+            (rej.name && pName && rej.name.toLowerCase() === pName)
+        );
+      });
+
+      const rejectSummary = `${rejectedPartnerName || 'Delivery partner'} ne Order ${
+        ord.orderNumber
+      } reject kar diya${reason ? ` (${reason})` : ''}.`;
+
+      if (autoReassignOnRejectRef.current && nextOnlinePartner) {
+        try {
+          const payload = {
+            mode: 'Self Delivery',
+            partnerId: nextOnlinePartner.id || nextOnlinePartner._id,
+            partnerName: nextOnlinePartner.name,
+            partnerPhone: nextOnlinePartner.phone || '',
+            deliveryCharge: Number(ord.deliveryFee) || 35,
+            partnerStatus: 'Assigned',
+            reassignedFrom: rejectedPartnerName || '',
+          };
+          await erpApi?.assignDelivery?.(ord._id, payload);
+          setOrders((prev) =>
+            prev.map((o) =>
+              o._id === ord._id
+                ? {
+                    ...o,
+                    delivery: {
+                      ...(o.delivery || {}),
+                      ...payload,
+                      status: 'Assigned',
+                      partnerResponse: 'Assigned',
+                      rejected: false,
+                    },
+                  }
+                : o
+            )
+          );
+          showToast(
+            'warning',
+            `${rejectSummary} Dusra online partner "${nextOnlinePartner.name}" auto-assign kar diya gaya!`
+          );
+          await fetchAllData(true);
+          return;
+        } catch (err) {
+          showToast('error', `Auto-reassign fail hua: ${err?.message || 'Manual assign karein'}`);
+        }
+      } else {
+        showToast('error', `${rejectSummary} Kripya dusra delivery partner assign karein.`);
+      }
+
+      openDeliveryAssignModal(ord, rejectSummary);
+    },
+    [soundEnabled, fetchAllData, openDeliveryAssignModal, showToast]
+  );
+
   useEffect(() => {
     if (!socket || !connectSocket) return;
     connectSocket();
@@ -493,7 +762,91 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     const onOrderUpdated = (updated) => {
       if (!updated) return;
       setOrders((prev) => prev.map((o) => (o._id === updated._id ? updated : o)));
+      if (isOrderDeliveryRejected(updated)) {
+        handleDeliveryRejectedFallback(
+          updated,
+          updated.delivery?.rejectedByName || updated.delivery?.partnerName,
+          updated.delivery?.partnerPhone,
+          updated.delivery?.partnerId,
+          updated.delivery?.rejectionReason || updated.delivery?.reason
+        );
+      }
       fetchAllData(true);
+    };
+
+    const onDeliveryRejected = (payload) => {
+      if (!payload) return;
+      const targetOrder =
+        payload.order ||
+        ordersRef.current.find(
+          (o) =>
+            (payload.orderId && o._id === payload.orderId) ||
+            (payload.orderNumber && o.orderNumber === payload.orderNumber)
+        );
+      if (targetOrder) {
+        handleDeliveryRejectedFallback(
+          targetOrder,
+          payload.partnerName || targetOrder.delivery?.partnerName,
+          payload.partnerPhone || targetOrder.delivery?.partnerPhone,
+          payload.partnerId || targetOrder.delivery?.partnerId,
+          payload.reason || payload.rejectionReason
+        );
+      }
+    };
+
+    const onDeliveryPartnersUpdate = (payload) => {
+      const list = Array.isArray(payload) ? payload : payload?.partners || payload?.riders;
+      if (Array.isArray(list)) {
+        setLiveDeliveryPartners(list);
+      }
+    };
+
+    const onPartnerStatusUpdate = (partnerUpdate) => {
+      if (!partnerUpdate) return;
+      const pid = String(partnerUpdate.partnerId || partnerUpdate._id || partnerUpdate.id || '');
+      const cleanPhone = String(partnerUpdate.phone || '').replace(/\D/g, '');
+      const isOnline =
+        partnerUpdate.isOnline ??
+        (String(partnerUpdate.status || '').toLowerCase() === 'online');
+
+      if (pid || cleanPhone) {
+        setEmployees((prev) =>
+          prev.map((emp) => {
+            const matchId = pid && String(emp._id) === pid;
+            const matchPhone =
+              cleanPhone && String(emp.phone || '').replace(/\D/g, '') === cleanPhone;
+            return matchId || matchPhone
+              ? { ...emp, isOnline, status: isOnline ? 'Online' : 'Offline' }
+              : emp;
+          })
+        );
+        setLiveDeliveryPartners((prev) => {
+          const exists = prev.some(
+            (p) =>
+              (pid && String(p._id || p.id || p.partnerId) === pid) ||
+              (cleanPhone && String(p.phone || '').replace(/\D/g, '') === cleanPhone)
+          );
+          if (exists) {
+            return prev.map((p) => {
+              const matchId = pid && String(p._id || p.id || p.partnerId) === pid;
+              const matchPhone =
+                cleanPhone && String(p.phone || '').replace(/\D/g, '') === cleanPhone;
+              return matchId || matchPhone
+                ? { ...p, ...partnerUpdate, isOnline, status: isOnline ? 'Online' : 'Offline' }
+                : p;
+            });
+          }
+          return [
+            ...prev,
+            {
+              ...partnerUpdate,
+              id: pid || cleanPhone,
+              isOnline,
+              status: isOnline ? 'Online' : 'Offline',
+            },
+          ];
+        });
+      }
     };
 
     const onNotificationNew = (notif) => {
@@ -512,16 +865,22 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
     socket.on('order:created', onOrderCreated);
     socket.on('order:updated', onOrderUpdated);
+    socket.on('delivery:rejected', onDeliveryRejected);
+    socket.on('delivery:partners', onDeliveryPartnersUpdate);
+    socket.on('delivery:partner_status', onPartnerStatusUpdate);
     socket.on('notification:new', onNotificationNew);
     socket.on('store:updated', onStoreUpdated);
 
     return () => {
       socket.off('order:created', onOrderCreated);
       socket.off('order:updated', onOrderUpdated);
+      socket.off('delivery:rejected', onDeliveryRejected);
+      socket.off('delivery:partners', onDeliveryPartnersUpdate);
+      socket.off('delivery:partner_status', onPartnerStatusUpdate);
       socket.off('notification:new', onNotificationNew);
       socket.off('store:updated', onStoreUpdated);
     };
-  }, [soundEnabled, fetchAllData, showToast]);
+  }, [soundEnabled, fetchAllData, showToast, handleDeliveryRejectedFallback]);
 
   const handleVerifyOrderPayment = async (ord) => {
     if (!ord?._id) return;
@@ -560,24 +919,92 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     setRejectModal({ open: false, order: null, reason: '' });
   };
 
+  const handleQuickAssignPartner = async (partner) => {
+    if (!deliveryModal.order || !partner) return;
+    const targetOrder = deliveryModal.order;
+    const payload = {
+      mode: 'Self Delivery',
+      partnerId: partner.id || partner._id,
+      partnerName: partner.name,
+      partnerPhone: partner.phone || '',
+      deliveryCharge: Number(deliveryModal.deliveryCharge) || 35,
+      partnerStatus: 'Assigned',
+    };
+    try {
+      await erpApi?.assignDelivery?.(targetOrder._id, payload);
+      setOrders((prev) =>
+        prev.map((o) =>
+          o._id === targetOrder._id
+            ? {
+                ...o,
+                delivery: {
+                  ...(o.delivery || {}),
+                  ...payload,
+                  status: 'Assigned',
+                  partnerResponse: 'Assigned',
+                  rejected: false,
+                },
+              }
+            : o
+        )
+      );
+      showToast('success', `${partner.name} ko order ${targetOrder.orderNumber} assign ho gaya!`);
+      setDeliveryModal({
+        open: false,
+        order: null,
+        mode: 'Self Delivery',
+        partnerId: '',
+        partnerName: '',
+        partnerPhone: '',
+        deliveryCharge: 35,
+        rejectionInfo: '',
+      });
+      await fetchAllData(true);
+    } catch (err) {
+      showToast('error', err?.message || 'Failed to assign delivery partner.');
+    }
+  };
+
   const handleAssignDelivery = async (e) => {
     e.preventDefault();
     if (!deliveryModal.order) return;
+    const targetOrder = deliveryModal.order;
+    const payload = {
+      mode: deliveryModal.mode,
+      partnerId: deliveryModal.partnerId || undefined,
+      partnerName: deliveryModal.partnerName.trim() || 'Self Rider',
+      partnerPhone: deliveryModal.partnerPhone.trim(),
+      deliveryCharge: Number(deliveryModal.deliveryCharge) || 0,
+      partnerStatus: 'Assigned',
+    };
     try {
-      await erpApi?.assignDelivery?.(deliveryModal.order._id, {
-        mode: deliveryModal.mode,
-        partnerName: deliveryModal.partnerName.trim() || 'Self Rider',
-        partnerPhone: deliveryModal.partnerPhone.trim(),
-        deliveryCharge: Number(deliveryModal.deliveryCharge) || 0,
-      });
+      await erpApi?.assignDelivery?.(targetOrder._id, payload);
+      setOrders((prev) =>
+        prev.map((o) =>
+          o._id === targetOrder._id
+            ? {
+                ...o,
+                delivery: {
+                  ...(o.delivery || {}),
+                  ...payload,
+                  status: 'Assigned',
+                  partnerResponse: 'Assigned',
+                  rejected: false,
+                },
+              }
+            : o
+        )
+      );
       showToast('success', 'Delivery assignment saved.');
       setDeliveryModal({
         open: false,
         order: null,
         mode: 'Self Delivery',
+        partnerId: '',
         partnerName: '',
         partnerPhone: '',
         deliveryCharge: 35,
+        rejectionInfo: '',
       });
       await fetchAllData(true);
     } catch (err) {
@@ -708,238 +1135,6 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     }
   };
 
-  const handleDeleteProduct = (prod) => {
-    setConfirmState({
-      open: true,
-      title: 'Delete Menu Item',
-      message: `Remove "${prod.name}" from menu?`,
-      onConfirm: async () => {
-        try {
-          await erpApi?.deleteProduct?.(prod._id);
-          showToast('success', 'Menu item deleted.');
-          await fetchAllData(true);
-        } catch (err) {
-          showToast('error', err?.message || 'Delete failed.');
-        } finally {
-          setConfirmState((s) => ({ ...s, open: false }));
-        }
-      },
-    });
-  };
-
-  const handleAddCategory = async (e) => {
-    e.preventDefault();
-    if (!newCategoryName.trim()) return;
-    try {
-      await erpApi?.createCategory?.({ name: newCategoryName.trim() });
-      setNewCategoryName('');
-      showToast('success', 'Category added.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to add category.');
-    }
-  };
-
-  const handleBulkPriceUpdate = async () => {
-    try {
-      await erpApi?.bulkUpdatePrices?.({
-        percentage: Number(bulkPricePct) || 0,
-        category: bulkCategory === 'All' ? '' : bulkCategory,
-      });
-      showToast('success', 'Bulk menu prices updated.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Bulk price update failed.');
-    }
-  };
-
-  const handleAddIngredient = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.createIngredient?.({
-        ...ingredientForm,
-        currentStock: Number(ingredientForm.currentStock) || 0,
-        minStockThreshold: Number(ingredientForm.minStockThreshold) || 0,
-        costPerUnit: Number(ingredientForm.costPerUnit) || 0,
-      });
-      setIngredientForm({
-        name: '',
-        category: 'Vegetables',
-        unit: 'g',
-        currentStock: '',
-        minStockThreshold: '',
-        costPerUnit: '',
-        expiryDate: '',
-      });
-      showToast('success', 'Ingredient added.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to add ingredient.');
-    }
-  };
-
-  const handleRecordPurchase = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.createPurchase?.({
-        ...purchaseForm,
-        quantity: Number(purchaseForm.quantity) || 0,
-        totalCost: Number(purchaseForm.totalCost) || 0,
-      });
-      setPurchaseForm({ ingredientId: '', supplierId: '', quantity: '', totalCost: '', invoiceNo: '' });
-      showToast('success', 'Purchase recorded & stock updated.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to record purchase.');
-    }
-  };
-
-  const handleAdjustStock = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.adjustStock?.({
-        ...adjustForm,
-        quantity: Number(adjustForm.quantity) || 0,
-      });
-      setAdjustForm({ ingredientId: '', type: 'Wastage', quantity: '', reason: '' });
-      showToast('success', 'Stock adjustment saved.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Stock adjustment failed.');
-    }
-  };
-
-  const handleSaveRecipe = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.saveRecipe?.({
-        productId: recipeForm.productId,
-        lines: recipeForm.lines
-          .filter((l) => l.ingredientId && Number(l.quantityPerServing) > 0)
-          .map((l) => ({
-            ingredientId: l.ingredientId,
-            quantityPerServing: Number(l.quantityPerServing),
-          })),
-      });
-      showToast('success', 'Recipe saved.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to save recipe.');
-    }
-  };
-
-  const handleAddCustomer = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.createCustomer?.(customerForm);
-      setCustomerForm({ name: '', phone: '', email: '', area: '', notes: '' });
-      showToast('success', 'Customer saved.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to save customer.');
-    }
-  };
-
-  const handleAddEmployee = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.createStaff?.({
-        ...employeeForm,
-        salaryMonthly: Number(employeeForm.salaryMonthly) || 0,
-      });
-      setEmployeeForm({
-        name: '',
-        email: '',
-        phone: '',
-        role: 'Chef',
-        shift: 'Evening',
-        salaryMonthly: 18000,
-        pin: '1122',
-      });
-      showToast('success', 'Staff member added.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to add staff.');
-    }
-  };
-
-  const handleUpdateStaffRole = async (userId, nextRole) => {
-    try {
-      await erpApi?.updateUserRole?.(userId, { role: nextRole });
-      showToast('success', `Role updated to ${nextRole}.`);
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Role update denied.');
-    }
-  };
-
-  const handleAddSupplier = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.createSupplier?.(supplierForm);
-      setSupplierForm({
-        name: '',
-        contactPerson: '',
-        phone: '',
-        category: 'Raw Materials',
-        paymentTerms: 'Net 7',
-      });
-      showToast('success', 'Supplier added.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to add supplier.');
-    }
-  };
-
-  const handleAddCoupon = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.createCoupon?.({
-        ...couponForm,
-        code: couponForm.code.trim().toUpperCase(),
-        discountValue: Number(couponForm.discountValue) || 0,
-        minOrderValue: Number(couponForm.minOrderValue) || 0,
-        maxDiscount: Number(couponForm.maxDiscount) || 0,
-        usageLimit: Number(couponForm.usageLimit) || 100,
-      });
-      setCouponForm({
-        code: '',
-        discountType: 'PERCENTAGE',
-        discountValue: 20,
-        minOrderValue: 199,
-        maxDiscount: 100,
-        firstOrderOnly: false,
-        usageLimit: 100,
-        expiryDate: '',
-      });
-      showToast('success', 'Coupon created.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to create coupon.');
-    }
-  };
-
-  const handleAddExpense = async (e) => {
-    e.preventDefault();
-    try {
-      await erpApi?.createExpense?.({
-        ...expenseForm,
-        amount: Number(expenseForm.amount) || 0,
-      });
-      setExpenseForm({
-        category: 'Packaging',
-        title: '',
-        amount: '',
-        paymentMethod: 'UPI',
-        notes: '',
-      });
-      showToast('success', 'Expense recorded.');
-      await fetchAllData(true);
-    } catch (err) {
-      showToast('error', err?.message || 'Failed to record expense.');
-    }
-  };
-
   const handleSaveSettings = async (e) => {
     e.preventDefault();
     if (!settings || savingSettings) return;
@@ -1062,6 +1257,8 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
               ? orders.filter((o) => o.status === 'New').length || null
               : item.id === 'notifications'
               ? unreadNotificationsCount || null
+              : item.id === 'delivery'
+              ? orders.filter((o) => isOrderDeliveryRejected(o)).length || null
               : null;
 
           return (
@@ -1132,6 +1329,26 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
       </Box>
     </Box>
   );
+
+  const modalOrderRejectedList = useMemo(() => {
+    if (!deliveryModal.order) return [];
+    const fromState = rejectedRidersByOrder[deliveryModal.order._id] || [];
+    const fromOrder = Array.isArray(deliveryModal.order.delivery?.rejectedPartners)
+      ? deliveryModal.order.delivery.rejectedPartners
+      : [];
+    const currentRejected =
+      isOrderDeliveryRejected(deliveryModal.order) && deliveryModal.order.delivery?.partnerName
+        ? [
+            {
+              id: String(deliveryModal.order.delivery?.partnerId || ''),
+              name: deliveryModal.order.delivery?.partnerName || '',
+              phone: deliveryModal.order.delivery?.partnerPhone || '',
+            },
+          ]
+        : [];
+    return [...fromState, ...fromOrder, ...currentRejected];
+  }, [deliveryModal.order, rejectedRidersByOrder]);
+
   return (
     <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: '#f8f9fb' }}>
       {/* Top Bar */}
@@ -1165,6 +1382,13 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
               size="small"
               label={settings?.isOpen && !settings?.temporaryPause ? 'Kitchen Live' : 'Kitchen Paused/Closed'}
               color={settings?.isOpen && !settings?.temporaryPause ? 'success' : 'warning'}
+              sx={{ fontWeight: 700 }}
+            />
+            <Chip
+              size="small"
+              variant="outlined"
+              color={onlineDeliveryPartners.length > 0 ? 'success' : 'default'}
+              label={`${onlineDeliveryPartners.length} Riders Online`}
               sx={{ fontWeight: 700 }}
             />
           </Box>
@@ -1391,331 +1615,353 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
         {/* ==================== 2. LIVE ORDERS ==================== */}
         {activeTab === 'orders' && (
-  <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-    <Paper
-      className="ck-card"
-      sx={{
-        p: 2,
-        display: 'flex',
-        flexWrap: 'wrap',
-        gap: 1.5,
-        alignItems: 'center',
-        justifyContent: 'space-between',
-      }}
-    >
-      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5 }}>
-        <FormControl size="small" sx={{ minWidth: 165 }}>
-          <InputLabel>Source</InputLabel>
-          <Select
-            label="Source"
-            value={orderSourceFilter}
-            onChange={(e) => {
-              setOrderSourceFilter(e.target.value);
-              setOrderPage(1);
-            }}
-          >
-            <MenuItem value="All">All Sources</MenuItem>
-            {ORDER_SOURCES.map((s) => (
-              <MenuItem key={s} value={s}>
-                {s}
-              </MenuItem>
-            ))}
-          </Select>
-        </FormControl>
-
-        <FormControl size="small" sx={{ minWidth: 165 }}>
-          <InputLabel>Status</InputLabel>
-          <Select
-            label="Status"
-            value={orderStatusFilter}
-            onChange={(e) => {
-              setOrderStatusFilter(e.target.value);
-              setOrderPage(1);
-            }}
-          >
-            <MenuItem value="All">All Statuses</MenuItem>
-            {ORDER_STATUSES.map((st) => (
-              <MenuItem key={st} value={st}>
-                {st}
-              </MenuItem>
-            ))}
-          </Select>
-        </FormControl>
-      </Box>
-
-      <TextField
-        size="small"
-        placeholder="Search Order ID, Customer, Phone..."
-        value={orderSearch}
-        onChange={(e) => {
-          setOrderSearch(e.target.value);
-          setOrderPage(1);
-        }}
-        sx={{ minWidth: 250 }}
-      />
-    </Paper>
-
-    <TableContainer component={Paper} className="ck-card">
-      <Table size="small">
-        <TableHead>
-          <TableRow>
-            <TableCell>Order ID</TableCell>
-            <TableCell>Source</TableCell>
-            <TableCell>Customer</TableCell>
-            <TableCell>Items</TableCell>
-            <TableCell>Amount &amp; Payment Check</TableCell>
-            <TableCell>Status</TableCell>
-            <TableCell align="right">Actions</TableCell>
-          </TableRow>
-        </TableHead>
-        <TableBody>
-          {paginatedOrders.length === 0 ? (
-            <TableRow>
-              <TableCell colSpan={7} align="center" sx={{ py: 5 }}>
-                No orders match the active filter.
-              </TableCell>
-            </TableRow>
-          ) : (
-            paginatedOrders.map((ord) => {
-              const isCod = ['COD', 'Cash'].includes(String(ord.paymentMethod || '').trim());
-              const isPaymentVerified = isCod || ord.paymentStatus === 'Paid';
-              const tipVal = Number(ord.tipAmount ?? ord.delivery?.tipAmount ?? 0) || 0;
-
-              return (
-                <TableRow key={ord._id} hover>
-                  <TableCell sx={{ fontWeight: 700 }}>{ord.orderNumber}</TableCell>
-                  <TableCell>
-                    <Chip size="small" label={ord.source} variant="outlined" />
-                  </TableCell>
-                  <TableCell>
-                    <Typography variant="body2" fontWeight={600}>
-                      {ord.customerSnapshot?.name}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      {ord.customerSnapshot?.phone}
-                    </Typography>
-                  </TableCell>
-                  <TableCell>
-                    {(ord.items || []).map((i, idx) => (
-                      <Typography key={idx} variant="caption" display="block">
-                        {i.qty}× {i.name} {i.variant ? `(${i.variant})` : ''}
-                      </Typography>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <Paper
+              className="ck-card"
+              sx={{
+                p: 2,
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 1.5,
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5 }}>
+                <FormControl size="small" sx={{ minWidth: 165 }}>
+                  <InputLabel>Source</InputLabel>
+                  <Select
+                    label="Source"
+                    value={orderSourceFilter}
+                    onChange={(e) => {
+                      setOrderSourceFilter(e.target.value);
+                      setOrderPage(1);
+                    }}
+                  >
+                    <MenuItem value="All">All Sources</MenuItem>
+                    {ORDER_SOURCES.map((s) => (
+                      <MenuItem key={s} value={s}>
+                        {s}
+                      </MenuItem>
                     ))}
-                    {ord.cookingInstructions && (
-                      <Typography variant="caption" color="warning.main" display="block">
-                        Note: {ord.cookingInstructions}
-                      </Typography>
-                    )}
-                  </TableCell>
+                  </Select>
+                </FormControl>
 
-                  {/* Amount, Tip & Payment Verification Details */}
-                  <TableCell>
-                    <Typography variant="body2" fontWeight={700}>
-                      ₹{ord.totalAmount}
-                      {tipVal > 0 && (
-                        <Typography
-                          component="span"
-                          variant="caption"
-                          color="warning.dark"
-                          fontWeight={700}
-                          sx={{ ml: 0.75 }}
-                        >
-                          (Tip ₹{tipVal})
-                        </Typography>
-                      )}
-                    </Typography>
+                <FormControl size="small" sx={{ minWidth: 165 }}>
+                  <InputLabel>Status</InputLabel>
+                  <Select
+                    label="Status"
+                    value={orderStatusFilter}
+                    onChange={(e) => {
+                      setOrderStatusFilter(e.target.value);
+                      setOrderPage(1);
+                    }}
+                  >
+                    <MenuItem value="All">All Statuses</MenuItem>
+                    {ORDER_STATUSES.map((st) => (
+                      <MenuItem key={st} value={st}>
+                        {st}
+                      </MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+              </Box>
 
-                    <Box sx={{ mt: 0.4, display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
-                      <Typography variant="caption" color="text.secondary">
-                        {ord.paymentMethod} •
-                      </Typography>
-                      <Chip
-                        size="small"
-                        label={ord.paymentStatus || 'Pending'}
-                        color={
-                          ord.paymentStatus === 'Paid'
-                            ? 'success'
-                            : ord.paymentStatus === 'Failed'
-                            ? 'error'
-                            : 'warning'
-                        }
-                        sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
-                      />
-                    </Box>
+              <TextField
+                size="small"
+                placeholder="Search Order ID, Customer, Phone..."
+                value={orderSearch}
+                onChange={(e) => {
+                  setOrderSearch(e.target.value);
+                  setOrderPage(1);
+                }}
+                sx={{ minWidth: 250 }}
+              />
+            </Paper>
 
-                    {(ord.paymentMeta?.paymentRef || ord.paymentMeta?.customerUpiId) && (
-                      <Typography variant="caption" color="primary.main" display="block" sx={{ mt: 0.35, fontWeight: 600 }}>
-                        {ord.paymentMeta?.paymentRef ? `UTR: ${ord.paymentMeta.paymentRef}` : ''}
-                        {ord.paymentMeta?.paymentRef && ord.paymentMeta?.customerUpiId ? ' • ' : ''}
-                        {ord.paymentMeta?.customerUpiId ? `UPI: ${ord.paymentMeta.customerUpiId}` : ''}
-                      </Typography>
-                    )}
+            <TableContainer component={Paper} className="ck-card">
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Order ID</TableCell>
+                    <TableCell>Source</TableCell>
+                    <TableCell>Customer</TableCell>
+                    <TableCell>Items</TableCell>
+                    <TableCell>Amount &amp; Payment Check</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell align="right">Actions</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {paginatedOrders.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={7} align="center" sx={{ py: 5 }}>
+                        No orders match the active filter.
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    paginatedOrders.map((ord) => {
+                      const isCod = ['COD', 'Cash'].includes(String(ord.paymentMethod || '').trim());
+                      const isPaymentVerified = isCod || ord.paymentStatus === 'Paid';
+                      const tipVal = Number(ord.tipAmount ?? ord.delivery?.tipAmount ?? 0) || 0;
+                      const riderRejected = isOrderDeliveryRejected(ord);
+                      const canAssignRider =
+                        ['Accepted', 'Confirmed', 'Preparing', 'Ready for Pickup', 'Out for Delivery'].includes(
+                          ord.status
+                        ) || riderRejected;
 
-                    {ord.refundStatus && ord.refundStatus !== 'None' && (
-                      <Typography variant="caption" color="error.main" display="block">
-                        Refund: {ord.refundStatus}
-                      </Typography>
-                    )}
-                  </TableCell>
+                      return (
+                        <TableRow key={ord._id} hover>
+                          <TableCell sx={{ fontWeight: 700 }}>{ord.orderNumber}</TableCell>
+                          <TableCell>
+                            <Chip size="small" label={ord.source} variant="outlined" />
+                          </TableCell>
+                          <TableCell>
+                            <Typography variant="body2" fontWeight={600}>
+                              {ord.customerSnapshot?.name}
+                            </Typography>
+                            <Typography variant="caption" color="text.secondary">
+                              {ord.customerSnapshot?.phone}
+                            </Typography>
+                          </TableCell>
+                          <TableCell>
+                            {(ord.items || []).map((i, idx) => (
+                              <Typography key={idx} variant="caption" display="block">
+                                {i.qty}× {i.name} {i.variant ? `(${i.variant})` : ''}
+                              </Typography>
+                            ))}
+                            {ord.cookingInstructions && (
+                              <Typography variant="caption" color="warning.main" display="block">
+                                Note: {ord.cookingInstructions}
+                              </Typography>
+                            )}
+                          </TableCell>
 
-                  <TableCell>
-                    <Chip
-                      size="small"
-                      label={ord.status}
-                      color={
-                        ord.status === 'Delivered'
-                          ? 'success'
-                          : ['Cancelled', 'Rejected', 'Refunded'].includes(ord.status)
-                          ? 'error'
-                          : 'warning'
-                      }
-                    />
-                    {ord.cancellationReason && (
-                      <Typography variant="caption" color="error.main" display="block" sx={{ mt: 0.4 }}>
-                        Reason: {ord.cancellationReason}
-                      </Typography>
-                    )}
-                  </TableCell>
+                          {/* Amount, Tip & Payment Verification Details */}
+                          <TableCell>
+                            <Typography variant="body2" fontWeight={700}>
+                              ₹{ord.totalAmount}
+                              {tipVal > 0 && (
+                                <Typography
+                                  component="span"
+                                  variant="caption"
+                                  color="warning.dark"
+                                  fontWeight={700}
+                                  sx={{ ml: 0.75 }}
+                                >
+                                  (Tip ₹{tipVal})
+                                </Typography>
+                              )}
+                            </Typography>
 
-                  <TableCell align="right">
-                    <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 0.75, flexWrap: 'wrap' }}>
-                      <Button size="small" variant="outlined" onClick={() => setSelectedOrder(ord)}>
-                        Details
-                      </Button>
+                            <Box sx={{ mt: 0.4, display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
+                              <Typography variant="caption" color="text.secondary">
+                                {ord.paymentMethod} •
+                              </Typography>
+                              <Chip
+                                size="small"
+                                label={ord.paymentStatus || 'Pending'}
+                                color={
+                                  ord.paymentStatus === 'Paid'
+                                    ? 'success'
+                                    : ord.paymentStatus === 'Failed'
+                                    ? 'error'
+                                    : 'warning'
+                                }
+                                sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
+                              />
+                            </Box>
 
-                      {/* Step 1: Verify UPI/Online Payment BEFORE Accepting Order */}
-                      {ord.status === 'New' && !isCod && ord.paymentStatus !== 'Paid' && (
-                        <Button
-                          size="small"
-                          variant="contained"
-                          color="info"
-                          onClick={() => handleVerifyOrderPayment(ord)}
-                          sx={{ fontWeight: 700 }}
-                        >
-                          Verify Payment
-                        </Button>
-                      )}
+                            {(ord.paymentMeta?.paymentRef || ord.paymentMeta?.customerUpiId) && (
+                              <Typography variant="caption" color="primary.main" display="block" sx={{ mt: 0.35, fontWeight: 600 }}>
+                                {ord.paymentMeta?.paymentRef ? `UTR: ${ord.paymentMeta.paymentRef}` : ''}
+                                {ord.paymentMeta?.paymentRef && ord.paymentMeta?.customerUpiId ? ' • ' : ''}
+                                {ord.paymentMeta?.customerUpiId ? `UPI: ${ord.paymentMeta.customerUpiId}` : ''}
+                              </Typography>
+                            )}
 
-                      {/* Step 2: Accept (enabled once COD or Payment Verified) or Reject with Reason */}
-                      {ord.status === 'New' && (
-                        <>
-                          <Button
-                            size="small"
-                            variant="contained"
-                            color="success"
-                            disabled={!isPaymentVerified}
-                            title={!isPaymentVerified ? 'Verify UPI payment first before accepting' : 'Accept Order'}
-                            onClick={() => handleOrderStatusChange(ord._id, 'Accepted')}
-                          >
-                            Accept
-                          </Button>
-                          <Button
-                            size="small"
-                            variant="outlined"
-                            color="error"
-                            onClick={() =>
-                              setRejectModal({
-                                open: true,
-                                order: ord,
-                                reason: !isPaymentVerified
-                                  ? 'Payment not received / could not be verified.'
-                                  : '',
-                              })
-                            }
-                          >
-                            Reject
-                          </Button>
-                        </>
-                      )}
+                            {ord.refundStatus && ord.refundStatus !== 'None' && (
+                              <Typography variant="caption" color="error.main" display="block">
+                                Refund: {ord.refundStatus}
+                              </Typography>
+                            )}
+                          </TableCell>
 
-                      {['Accepted', 'Confirmed'].includes(ord.status) && (
-                        <Button
-                          size="small"
-                          variant="contained"
-                          color="secondary"
-                          onClick={() => handleOrderStatusChange(ord._id, 'Preparing')}
-                        >
-                          Prep
-                        </Button>
-                      )}
-                      {ord.status === 'Preparing' && (
-                        <Button
-                          size="small"
-                          variant="contained"
-                          onClick={() => handleOrderStatusChange(ord._id, 'Ready for Pickup')}
-                        >
-                          Ready
-                        </Button>
-                      )}
-                      {ord.status === 'Ready for Pickup' && (
-                        <>
-                          <Button
-                            size="small"
-                            variant="outlined"
-                            onClick={() =>
-                              setDeliveryModal({
-                                open: true,
-                                order: ord,
-                                mode: ord.delivery?.mode || 'Self Delivery',
-                                partnerName: ord.delivery?.partnerName || '',
-                                partnerPhone: ord.delivery?.partnerPhone || '',
-                                deliveryCharge: ord.deliveryFee || 35,
-                              })
-                            }
-                          >
-                            Assign Rider
-                          </Button>
-                          <Button
-                            size="small"
-                            variant="contained"
-                            onClick={() => handleOrderStatusChange(ord._id, 'Out for Delivery')}
-                          >
-                            Dispatch
-                          </Button>
-                        </>
-                      )}
-                      {ord.status === 'Out for Delivery' && (
-                        <Button
-                          size="small"
-                          variant="contained"
-                          color="success"
-                          onClick={() => handleOrderStatusChange(ord._id, 'Delivered')}
-                        >
-                          Mark Delivered
-                        </Button>
-                      )}
-                      {['Cancelled', 'Rejected'].includes(ord.status) &&
-                        ord.refundStatus !== 'Processed' &&
-                        ord.paymentStatus === 'Paid' && (
-                          <Button size="small" color="warning" onClick={() => handleRefundOrder(ord)}>
-                            Refund
-                          </Button>
-                        )}
-                    </Box>
-                  </TableCell>
-                </TableRow>
-              );
-            })
-          )}
-        </TableBody>
-      </Table>
-    </TableContainer>
+                          <TableCell>
+                            <Chip
+                              size="small"
+                              label={ord.status}
+                              color={
+                                ord.status === 'Delivered'
+                                  ? 'success'
+                                  : ['Cancelled', 'Rejected', 'Refunded'].includes(ord.status)
+                                  ? 'error'
+                                  : 'warning'
+                              }
+                            />
+                            {riderRejected && (
+                              <Chip
+                                size="small"
+                                color="error"
+                                label="Rider Rejected"
+                                sx={{ mt: 0.5, display: 'flex', width: 'fit-content', fontWeight: 700 }}
+                              />
+                            )}
+                            {ord.delivery?.partnerName && !riderRejected && (
+                              <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.4 }}>
+                                Rider: {ord.delivery.partnerName}
+                              </Typography>
+                            )}
+                            {ord.cancellationReason && (
+                              <Typography variant="caption" color="error.main" display="block" sx={{ mt: 0.4 }}>
+                                Reason: {ord.cancellationReason}
+                              </Typography>
+                            )}
+                          </TableCell>
 
-    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-      <Typography variant="caption" color="text.secondary">
-        Showing {paginatedOrders.length} of {filteredOrders.length} orders (Page {orderPage} of {totalOrderPages})
-      </Typography>
-      <Box sx={{ display: 'flex', gap: 1 }}>
-        <Button size="small" disabled={orderPage <= 1} onClick={() => setOrderPage((p) => p - 1)}>
-          Prev
-        </Button>
-        <Button size="small" disabled={orderPage >= totalOrderPages} onClick={() => setOrderPage((p) => p + 1)}>
-          Next
-        </Button>
-      </Box>
-    </Box>
-  </Box>
-)}
+                          <TableCell align="right">
+                            <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: 0.75, flexWrap: 'wrap' }}>
+                              <Button size="small" variant="outlined" onClick={() => setSelectedOrder(ord)}>
+                                Details
+                              </Button>
+
+                              {/* Step 1: Verify UPI/Online Payment BEFORE Accepting Order */}
+                              {ord.status === 'New' && !isCod && ord.paymentStatus !== 'Paid' && (
+                                <Button
+                                  size="small"
+                                  variant="contained"
+                                  color="info"
+                                  onClick={() => handleVerifyOrderPayment(ord)}
+                                  sx={{ fontWeight: 700 }}
+                                >
+                                  Verify Payment
+                                </Button>
+                              )}
+
+                              {/* Step 2: Accept (enabled once COD or Payment Verified) or Reject with Reason */}
+                              {ord.status === 'New' && (
+                                <>
+                                  <Button
+                                    size="small"
+                                    variant="contained"
+                                    color="success"
+                                    disabled={!isPaymentVerified}
+                                    title={!isPaymentVerified ? 'Verify UPI payment first before accepting' : 'Accept Order'}
+                                    onClick={() => handleOrderStatusChange(ord._id, 'Accepted')}
+                                  >
+                                    Accept
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    variant="outlined"
+                                    color="error"
+                                    onClick={() =>
+                                      setRejectModal({
+                                        open: true,
+                                        order: ord,
+                                        reason: !isPaymentVerified
+                                          ? 'Payment not received / could not be verified.'
+                                          : '',
+                                      })
+                                    }
+                                  >
+                                    Reject
+                                  </Button>
+                                </>
+                              )}
+
+                              {['Accepted', 'Confirmed'].includes(ord.status) && (
+                                <Button
+                                  size="small"
+                                  variant="contained"
+                                  color="secondary"
+                                  onClick={() => handleOrderStatusChange(ord._id, 'Preparing')}
+                                >
+                                  Prep
+                                </Button>
+                              )}
+                              {ord.status === 'Preparing' && (
+                                <Button
+                                  size="small"
+                                  variant="contained"
+                                  onClick={() => handleOrderStatusChange(ord._id, 'Ready for Pickup')}
+                                >
+                                  Ready
+                                </Button>
+                              )}
+                              {canAssignRider &&
+                                !['Delivered', 'Cancelled', 'Rejected', 'Refunded'].includes(ord.status) && (
+                                  <Button
+                                    size="small"
+                                    variant={riderRejected ? 'contained' : 'outlined'}
+                                    color={riderRejected ? 'error' : 'primary'}
+                                    onClick={() =>
+                                      openDeliveryAssignModal(
+                                        ord,
+                                        riderRejected
+                                          ? `Previous rider (${ord.delivery?.partnerName || 'Rider'}) ne order reject kiya. Dusra online partner chunein.`
+                                          : ''
+                                      )
+                                    }
+                                  >
+                                    {riderRejected
+                                      ? 'Assign Another Rider'
+                                      : ord.delivery?.partnerName
+                                      ? 'Change Rider'
+                                      : 'Assign Rider'}
+                                  </Button>
+                                )}
+                              {ord.status === 'Ready for Pickup' && (
+                                <Button
+                                  size="small"
+                                  variant="contained"
+                                  onClick={() => handleOrderStatusChange(ord._id, 'Out for Delivery')}
+                                >
+                                  Dispatch
+                                </Button>
+                              )}
+                              {ord.status === 'Out for Delivery' && (
+                                <Button
+                                  size="small"
+                                  variant="contained"
+                                  color="success"
+                                  onClick={() => handleOrderStatusChange(ord._id, 'Delivered')}
+                                >
+                                  Mark Delivered
+                                </Button>
+                              )}
+                              {['Cancelled', 'Rejected'].includes(ord.status) &&
+                                ord.refundStatus !== 'Processed' &&
+                                ord.paymentStatus === 'Paid' && (
+                                  <Button size="small" color="warning" onClick={() => handleRefundOrder(ord)}>
+                                    Refund
+                                  </Button>
+                                )}
+                            </Box>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </TableContainer>
+
+            <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Typography variant="caption" color="text.secondary">
+                Showing {paginatedOrders.length} of {filteredOrders.length} orders (Page {orderPage} of {totalOrderPages})
+              </Typography>
+              <Box sx={{ display: 'flex', gap: 1 }}>
+                <Button size="small" disabled={orderPage <= 1} onClick={() => setOrderPage((p) => p - 1)}>
+                  Prev
+                </Button>
+                <Button size="small" disabled={orderPage >= totalOrderPages} onClick={() => setOrderPage((p) => p + 1)}>
+                  Next
+                </Button>
+              </Box>
+            </Box>
+          </Box>
+        )}
 
         {/* ==================== 3. KITCHEN DISPLAY SYSTEM (KDS) ==================== */}
         {activeTab === 'kds' && (
@@ -2402,53 +2648,126 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
         {/* ==================== 8. DELIVERY MANAGEMENT ==================== */}
         {activeTab === 'delivery' && (
-          <TableContainer component={Paper} className="ck-card">
-            <Table size="small">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Order</TableCell>
-                  <TableCell>Delivery Mode</TableCell>
-                  <TableCell>Rider / Partner</TableCell>
-                  <TableCell>Charge</TableCell>
-                  <TableCell>Status</TableCell>
-                  <TableCell align="right">Assign</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {orders
-                  .filter((o) => !['Rejected', 'Cancelled'].includes(o.status))
-                  .map((o) => (
-                    <TableRow key={o._id} hover>
-                      <TableCell sx={{ fontWeight: 700 }}>{o.orderNumber}</TableCell>
-                      <TableCell>{o.delivery?.mode || 'Self Delivery'}</TableCell>
-                      <TableCell>
-                        {o.delivery?.partnerName || 'Unassigned'} {o.delivery?.partnerPhone ? `(${o.delivery.partnerPhone})` : ''}
-                      </TableCell>
-                      <TableCell>₹{o.deliveryFee || 0}</TableCell>
-                      <TableCell><Chip size="small" label={o.status} /></TableCell>
-                      <TableCell align="right">
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          onClick={() =>
-                            setDeliveryModal({
-                              open: true,
-                              order: o,
-                              mode: o.delivery?.mode || 'Self Delivery',
-                              partnerName: o.delivery?.partnerName || '',
-                              partnerPhone: o.delivery?.partnerPhone || '',
-                              deliveryCharge: o.deliveryFee || 35,
-                            })
-                          }
-                        >
-                          Manage Delivery
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-              </TableBody>
-            </Table>
-          </TableContainer>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {/* Live Online Delivery Partners Strip */}
+            <Paper className="ck-card" sx={{ p: 2 }}>
+              <Stack
+                direction={{ xs: 'column', sm: 'row' }}
+                justifyContent="space-between"
+                alignItems={{ xs: 'flex-start', sm: 'center' }}
+                gap={1.5}
+              >
+                <Box>
+                  <Typography variant="subtitle1" fontWeight={800}>
+                    Online Delivery Partners ({onlineDeliveryPartners.length} / {deliveryPartners.length})
+                  </Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    Agar koi delivery partner apne page se order reject karta hai, toh dusra online rider automatic/1-click assign ho sakta hai.
+                  </Typography>
+                </Box>
+                <FormControlLabel
+                  control={
+                    <Switch
+                      checked={autoReassignOnReject}
+                      onChange={(e) => setAutoReassignOnReject(e.target.checked)}
+                    />
+                  }
+                  label="Auto-Assign Next Rider on Reject"
+                />
+              </Stack>
+
+              <Stack direction="row" spacing={1} flexWrap="wrap" sx={{ mt: 1.5, gap: 1 }}>
+                {deliveryPartners.length === 0 ? (
+                  <Typography variant="body2" color="text.secondary">
+                    Staff &amp; RBAC mein "Delivery Staff" add karein ya Delivery Partner app online karein.
+                  </Typography>
+                ) : (
+                  deliveryPartners.map((partner) => {
+                    const st = getPartnerOnlineState(partner);
+                    return (
+                      <Chip
+                        key={partner.id || partner._id || partner.name}
+                        color={st.isOnline ? 'success' : 'default'}
+                        variant={st.isOnline ? 'filled' : 'outlined'}
+                        label={`${partner.name}${partner.phone ? ` (${partner.phone})` : ''} • ${st.label}`}
+                        sx={{ fontWeight: 700 }}
+                      />
+                    );
+                  })
+                )}
+              </Stack>
+            </Paper>
+
+            <TableContainer component={Paper} className="ck-card">
+              <Table size="small">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Order</TableCell>
+                    <TableCell>Delivery Mode</TableCell>
+                    <TableCell>Rider / Partner</TableCell>
+                    <TableCell>Partner Response</TableCell>
+                    <TableCell>Charge</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell align="right">Assign</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {orders
+                    .filter((o) => !['Rejected', 'Cancelled'].includes(o.status))
+                    .map((o) => {
+                      const riderRejected = isOrderDeliveryRejected(o);
+                      const partnerResp =
+                        o.delivery?.status ||
+                        o.delivery?.partnerResponse ||
+                        (o.delivery?.partnerName ? 'Assigned' : 'Pending');
+
+                      return (
+                        <TableRow key={o._id} hover>
+                          <TableCell sx={{ fontWeight: 700 }}>{o.orderNumber}</TableCell>
+                          <TableCell>{o.delivery?.mode || 'Self Delivery'}</TableCell>
+                          <TableCell>
+                            {o.delivery?.partnerName || 'Unassigned'}{' '}
+                            {o.delivery?.partnerPhone ? `(${o.delivery.partnerPhone})` : ''}
+                          </TableCell>
+                          <TableCell>
+                            <Chip
+                              size="small"
+                              label={riderRejected ? 'Rejected by Rider' : partnerResp}
+                              color={
+                                riderRejected
+                                  ? 'error'
+                                  : partnerResp === 'Accepted'
+                                  ? 'success'
+                                  : 'default'
+                              }
+                            />
+                          </TableCell>
+                          <TableCell>₹{o.deliveryFee || 0}</TableCell>
+                          <TableCell><Chip size="small" label={o.status} /></TableCell>
+                          <TableCell align="right">
+                            <Button
+                              size="small"
+                              variant={riderRejected ? 'contained' : 'outlined'}
+                              color={riderRejected ? 'error' : 'primary'}
+                              onClick={() =>
+                                openDeliveryAssignModal(
+                                  o,
+                                  riderRejected
+                                    ? `Previous rider (${o.delivery?.partnerName || 'Rider'}) ne order reject kar diya. Dusra online partner assign karein.`
+                                    : ''
+                                )
+                              }
+                            >
+                              {riderRejected ? 'Assign Another' : 'Manage Delivery'}
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          </Box>
         )}
 
         {/* ==================== 9. STAFF & RBAC ==================== */}
@@ -2466,7 +2785,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
               <TextField size="small" required label="Name" value={employeeForm.name} onChange={(e) => setEmployeeForm({ ...employeeForm, name: e.target.value })} />
               <TextField size="small" label="Phone" value={employeeForm.phone} onChange={(e) => setEmployeeForm({ ...employeeForm, phone: e.target.value })} />
               <Select size="small" value={employeeForm.role} onChange={(e) => setEmployeeForm({ ...employeeForm, role: e.target.value })}>
-                {ROLES.map((r) => <MenuItem key={r} value={r}>{r}</MenuItem>)}
+                {assignableRoles.map((r) => <MenuItem key={r} value={r}>{r}</MenuItem>)}
               </Select>
               <Select size="small" value={employeeForm.shift} onChange={(e) => setEmployeeForm({ ...employeeForm, shift: e.target.value })}>
                 <MenuItem value="Morning">Morning</MenuItem>
@@ -2893,242 +3212,178 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
             )}
           </Paper>
         )}
-        {/* ==================== 16. Support ==================== */}
-{activeTab === 'support' && (
-  <Box
-    sx={{
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 2,
-      width: '100%',
-    }}
-  >
-    <Paper
-      elevation={0}
-      className="ck-card"
-      sx={{
-        p: { xs: 1.75, sm: 2.25 },
-        borderRadius: 3.5,
-        bgcolor: '#FFF7ED',
-        border: '1.5px solid #EAD7C0',
-        display: 'flex',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        flexWrap: 'wrap',
-        gap: 1.5,
-      }}
-    >
-      <Box>
-        <Typography variant="h6" fontWeight={800} sx={{ color: '#29150A' }}>
-          Customer Support &amp; Live Chat Desk
-        </Typography>
-        <Typography variant="body2" sx={{ color: '#6F4E37' }}>
-          Active tickets dekhein, support agent assign karein, aur real-time mein customer ko reply bhejein.
-        </Typography>
-      </Box>
 
-      <Chip
-        label={
-          typeof socket !== 'undefined' && socket?.connected
-            ? 'Live Socket Connected'
-            : 'Realtime Sync Ready'
-        }
-        size="small"
-        sx={{
-          fontWeight: 800,
-          bgcolor:
-            typeof socket !== 'undefined' && socket?.connected ? '#DCFCE7' : '#FEF3C7',
-          color:
-            typeof socket !== 'undefined' && socket?.connected ? '#166534' : '#92400E',
-          border: '1px solid #EAD7C0',
-        }}
-      />
-    </Paper>
+        {/* ==================== 16. SUPPORT ==================== */}
+        {activeTab === 'support' && (
+          <Box
+            sx={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 2,
+              width: '100%',
+            }}
+          >
+            <Paper
+              elevation={0}
+              className="ck-card"
+              sx={{
+                p: { xs: 1.75, sm: 2.25 },
+                borderRadius: 3.5,
+                bgcolor: '#FFF7ED',
+                border: '1.5px solid #EAD7C0',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 1.5,
+              }}
+            >
+              <Box>
+                <Typography variant="h6" fontWeight={800} sx={{ color: '#29150A' }}>
+                  Customer Support &amp; Live Chat Desk
+                </Typography>
+                <Typography variant="body2" sx={{ color: '#6F4E37' }}>
+                  Active tickets dekhein, support agent assign karein, aur real-time mein customer ko reply bhejein.
+                </Typography>
+              </Box>
 
-    <AdminSupportChatPanel
-      socket={typeof socket !== 'undefined' ? socket : undefined}
-      adminName={
-        (typeof settings !== 'undefined' && settings?.businessName) || 'Tapri Admin'
-      }
-      agents={typeof employees !== 'undefined' && Array.isArray(employees) ? employees : []}
-    />
-  </Box>
-)}
-{activeTab === 'settings' && settings && (
-  <Paper
-    component="form"
-    className="ck-card"
-    sx={{ p: 3, maxWidth: 780, display: 'flex', flexDirection: 'column', gap: 2 }}
-    onSubmit={async (e) => {
-      e.preventDefault();
-      await erpApi.updateStoreSettings(settings);
-      showToast('success', 'Kitchen settings saved to database.');
-      fetchAllData(true);
-    }}
-  >
-  </Paper>
-)}
+              <Chip
+                label={
+                  typeof socket !== 'undefined' && socket?.connected
+                    ? 'Live Socket Connected'
+                    : 'Realtime Sync Ready'
+                }
+                size="small"
+                sx={{
+                  fontWeight: 800,
+                  bgcolor:
+                    typeof socket !== 'undefined' && socket?.connected ? '#DCFCE7' : '#FEF3C7',
+                  color:
+                    typeof socket !== 'undefined' && socket?.connected ? '#166534' : '#92400E',
+                  border: '1px solid #EAD7C0',
+                }}
+              />
+            </Paper>
+
+            <AdminSupportChatPanel
+              socket={typeof socket !== 'undefined' ? socket : undefined}
+              adminName={
+                (typeof adminUser !== 'undefined' && adminUser?.name) ||
+                settings?.businessName ||
+                'Tapri Admin'
+              }
+              agents={Array.isArray(employees) ? employees : []}
+            />
+          </Box>
+        )}
 
         {/* ==================== 17. SETTINGS ==================== */}
         {activeTab === 'settings' && settings && (
           <Paper
             component="form"
             className="ck-card"
-            sx={{ p: 3, maxWidth: 780, display: 'flex', flexDirection: 'column', gap: 2 }}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              await erpApi.updateStoreSettings(settings);
-              showToast('success', 'Kitchen settings saved to database.');
-              fetchAllData(true);
+            sx={{
+              p: { xs: 2, sm: 3 },
+              maxWidth: 780,
+              width: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 2,
+              borderRadius: 3,
             }}
+            onSubmit={handleSaveSettings}
           >
-            <Typography variant="h6" fontWeight={800}>Business, Tax, Bank &amp; Security Settings</Typography>
+            <Typography variant="h6" fontWeight={800} sx={{ fontSize: { xs: '1.05rem', sm: '1.25rem' } }}>
+              Business, Tax, Bank &amp; Security Settings
+            </Typography>
+
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 2 }}>
-              <TextField size="small" label="Business Name" value={settings.businessName || ''} onChange={(e) => setSettings({ ...settings, businessName: e.target.value })} />
-              <TextField size="small" label="Contact Phone" value={settings.phone || ''} onChange={(e) => setSettings({ ...settings, phone: e.target.value })} />
-              <TextField size="small" label="FSSAI License No." value={settings.fssaiNumber || ''} onChange={(e) => setSettings({ ...settings, fssaiNumber: e.target.value })} />
-              <TextField size="small" label="GSTIN" value={settings.gstNumber || ''} onChange={(e) => setSettings({ ...settings, gstNumber: e.target.value })} />
-              <TextField size="small" type="number" label="GST / Tax %" value={settings.taxPercentage ?? 5} onChange={(e) => setSettings({ ...settings, taxPercentage: Number(e.target.value) })} />
-              <TextField size="small" type="number" label="Free Delivery Above (₹)" value={settings.freeDeliveryThreshold ?? 199} onChange={(e) => setSettings({ ...settings, freeDeliveryThreshold: Number(e.target.value) })} />
-              <TextField size="small" label="Bank Account / UPI" value={settings.bankDetails || ''} onChange={(e) => setSettings({ ...settings, bankDetails: e.target.value })} />
-              <TextField size="small" label="Invoice Prefix" value={settings.invoicePrefix || 'INV-CK'} onChange={(e) => setSettings({ ...settings, invoicePrefix: e.target.value })} />
+              <TextField
+                size="small"
+                label="Business Name"
+                value={settings.businessName || ''}
+                onChange={(e) => setSettings({ ...settings, businessName: e.target.value })}
+              />
+              <TextField
+                size="small"
+                label="Contact Phone"
+                value={settings.phone || ''}
+                onChange={(e) => setSettings({ ...settings, phone: e.target.value })}
+              />
+              <TextField
+                size="small"
+                label="FSSAI License No."
+                value={settings.fssaiNumber || ''}
+                onChange={(e) => setSettings({ ...settings, fssaiNumber: e.target.value })}
+              />
+              <TextField
+                size="small"
+                label="GSTIN"
+                value={settings.gstNumber || ''}
+                onChange={(e) => setSettings({ ...settings, gstNumber: e.target.value })}
+              />
+              <TextField
+                size="small"
+                type="number"
+                inputProps={{ min: 0, max: 100, step: '0.1' }}
+                label="GST / Tax %"
+                value={settings.taxPercentage ?? 5}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    taxPercentage: e.target.value === '' ? '' : Number(e.target.value),
+                  })
+                }
+              />
+              <TextField
+                size="small"
+                type="number"
+                inputProps={{ min: 0, step: '1' }}
+                label="Free Delivery Above (₹)"
+                value={settings.freeDeliveryThreshold ?? 199}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    freeDeliveryThreshold: e.target.value === '' ? '' : Number(e.target.value),
+                  })
+                }
+              />
+              <TextField
+                size="small"
+                label="Bank Account / UPI"
+                value={settings.bankDetails || ''}
+                onChange={(e) => setSettings({ ...settings, bankDetails: e.target.value })}
+              />
+              <TextField
+                size="small"
+                label="Invoice Prefix"
+                value={settings.invoicePrefix || 'INV-CK'}
+                onChange={(e) => setSettings({ ...settings, invoicePrefix: e.target.value })}
+              />
             </Box>
-            <TextField size="small" multiline rows={2} label="Kitchen Address" value={settings.address || ''} onChange={(e) => setSettings({ ...settings, address: e.target.value })} />
-            <Button type="submit" variant="contained" color="primary" sx={{ alignSelf: 'flex-start' }}>
-              Save All Settings
+
+            <TextField
+              size="small"
+              multiline
+              rows={2}
+              label="Kitchen Address"
+              value={settings.address || ''}
+              onChange={(e) => setSettings({ ...settings, address: e.target.value })}
+            />
+
+            <Button
+              type="submit"
+              variant="contained"
+              color="primary"
+              disabled={savingSettings}
+              sx={{ alignSelf: { xs: 'stretch', sm: 'flex-start' }, minHeight: 42, px: 2.5, borderRadius: 2, fontWeight: 700 }}
+            >
+              {savingSettings ? 'Saving...' : 'Save All Settings'}
             </Button>
           </Paper>
         )}
       </Box>
-    {activeTab === 'settings' && settings && (
-  <Paper
-    component="form"
-    className="ck-card"
-    sx={{
-      p: { xs: 2, sm: 3 },
-      maxWidth: 780,
-      width: '100%',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 2,
-      borderRadius: 3,
-    }}
-    onSubmit={handleSaveSettings}
-  >
-    <Typography variant="h6" fontWeight={800} sx={{ fontSize: { xs: '1.05rem', sm: '1.25rem' } }}>
-      Business, Tax, Bank &amp; Security Settings
-    </Typography>
 
-    <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, gap: 2 }}>
-      <TextField
-        size="small"
-        label="Business Name"
-        value={settings.businessName || ''}
-        onChange={(e) => setSettings({ ...settings, businessName: e.target.value })}
-      />
-      <TextField
-        size="small"
-        label="Contact Phone"
-        value={settings.phone || ''}
-        onChange={(e) => setSettings({ ...settings, phone: e.target.value })}
-      />
-      <TextField
-        size="small"
-        label="FSSAI License No."
-        value={settings.fssaiNumber || ''}
-        onChange={(e) => setSettings({ ...settings, fssaiNumber: e.target.value })}
-      />
-      <TextField
-        size="small"
-        label="GSTIN"
-        value={settings.gstNumber || ''}
-        onChange={(e) => setSettings({ ...settings, gstNumber: e.target.value })}
-      />
-      <TextField
-        size="small"
-        type="number"
-        inputProps={{ min: 0, max: 100, step: '0.1' }}
-        label="GST / Tax %"
-        value={settings.taxPercentage ?? 5}
-        onChange={(e) =>
-          setSettings({
-            ...settings,
-            taxPercentage: e.target.value === '' ? '' : Number(e.target.value),
-          })
-        }
-      />
-      <TextField
-        size="small"
-        type="number"
-        inputProps={{ min: 0, step: '1' }}
-        label="Free Delivery Above (₹)"
-        value={settings.freeDeliveryThreshold ?? 199}
-        onChange={(e) =>
-          setSettings({
-            ...settings,
-            freeDeliveryThreshold: e.target.value === '' ? '' : Number(e.target.value),
-          })
-        }
-      />
-      <TextField
-        size="small"
-        label="Bank Account / UPI"
-        value={settings.bankDetails || ''}
-        onChange={(e) => setSettings({ ...settings, bankDetails: e.target.value })}
-      />
-      <TextField
-        size="small"
-        label="Invoice Prefix"
-        value={settings.invoicePrefix || 'INV-CK'}
-        onChange={(e) => setSettings({ ...settings, invoicePrefix: e.target.value })}
-      />
-    </Box>
-
-    <TextField
-      size="small"
-      multiline
-      rows={2}
-      label="Kitchen Address"
-      value={settings.address || ''}
-      onChange={(e) => setSettings({ ...settings, address: e.target.value })}
-    />
-
-    <Button
-      type="submit"
-      variant="contained"
-      color="primary"
-      disabled={savingSettings}
-      sx={{ alignSelf: { xs: 'stretch', sm: 'flex-start' }, minHeight: 42, px: 2.5, borderRadius: 2, fontWeight: 700 }}
-    >
-      {savingSettings ? 'Saving...' : 'Save All Settings'}
-    </Button>
-  </Paper>
-)}
-
-{activeTab === 'support' && (
-  <AdminSupportChatPanel
-    apiBaseUrl={
-      typeof API_BASE_URL !== 'undefined'
-        ? API_BASE_URL
-        : import.meta.env.VITE_API_URL || 'http://localhost:5000/api'
-    }
-    token={typeof getToken === 'function' ? getToken() : ''}
-    agents={
-      typeof staffList !== 'undefined' && Array.isArray(staffList)
-        ? staffList
-        : typeof staff !== 'undefined' && Array.isArray(staff)
-        ? staff
-        : []
-    }
-    adminName={
-      (typeof adminUser !== 'undefined' && adminUser?.name) ||
-      (typeof currentUser !== 'undefined' && currentUser?.name) ||
-      settings?.businessName ||
-      'Tapri Admin'
-    }
-    socket={typeof socket !== 'undefined' ? socket : undefined}
-  />
-)}
       {/* Order Details Modal */}
       <Dialog open={Boolean(selectedOrder)} onClose={() => setSelectedOrder(null)} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ fontWeight: 800 }}>Order {selectedOrder?.orderNumber}</DialogTitle>
@@ -3175,22 +3430,194 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
         </DialogActions>
       </Dialog>
 
-      {/* Delivery Assignment Modal */}
-      <Dialog open={deliveryModal.open} onClose={() => setDeliveryModal({ ...deliveryModal, open: false })} maxWidth="xs" fullWidth>
+      {/* Delivery Assignment Modal (with Online Partners & Rejection Fallback) */}
+      <Dialog
+        open={deliveryModal.open}
+        onClose={() => setDeliveryModal((d) => ({ ...d, open: false }))}
+        maxWidth="sm"
+        fullWidth
+      >
         <form onSubmit={handleAssignDelivery}>
-          <DialogTitle sx={{ fontWeight: 700 }}>Delivery Partner — {deliveryModal.order?.orderNumber}</DialogTitle>
-          <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, pt: 1 }}>
-            <Select size="small" value={deliveryModal.mode} onChange={(e) => setDeliveryModal({ ...deliveryModal, mode: e.target.value })}>
+          <DialogTitle sx={{ fontWeight: 800 }}>
+            Assign Delivery Partner — {deliveryModal.order?.orderNumber}
+          </DialogTitle>
+          <DialogContent dividers sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+            {deliveryModal.rejectionInfo && (
+              <Alert severity="error" sx={{ fontWeight: 600 }}>
+                {deliveryModal.rejectionInfo}
+              </Alert>
+            )}
+
+            <Box
+              sx={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 1,
+              }}
+            >
+              <Typography variant="subtitle2" fontWeight={800}>
+                Online / Available Delivery Partners ({onlineDeliveryPartners.length})
+              </Typography>
+              <FormControlLabel
+                control={
+                  <Switch
+                    size="small"
+                    checked={autoReassignOnReject}
+                    onChange={(e) => setAutoReassignOnReject(e.target.checked)}
+                  />
+                }
+                label={<Typography variant="caption">Auto-assign next if rejected</Typography>}
+              />
+            </Box>
+
+            {deliveryPartners.length === 0 ? (
+              <Alert severity="info">
+                Koi delivery partner staff mein nahi mila. Staff &amp; RBAC mein "Delivery Staff" add karein ya neeche manually rider details daalein.
+              </Alert>
+            ) : (
+              <Stack spacing={1} sx={{ maxHeight: 230, overflowY: 'auto', pr: 0.5 }}>
+                {deliveryPartners.map((partner) => {
+                  const st = getPartnerOnlineState(partner);
+                  const pId = String(partner.id || partner._id || '');
+                  const hasRejectedThisOrder = modalOrderRejectedList.some(
+                    (rej) =>
+                      (rej.id && pId && rej.id === pId) ||
+                      (rej.phone && partner.phone && rej.phone === partner.phone) ||
+                      (rej.name &&
+                        partner.name &&
+                        rej.name.toLowerCase() === partner.name.toLowerCase())
+                  );
+                  const isSelected =
+                    (deliveryModal.partnerId && pId && deliveryModal.partnerId === pId) ||
+                    (deliveryModal.partnerName &&
+                      deliveryModal.partnerName.toLowerCase() ===
+                        String(partner.name || '').toLowerCase());
+
+                  return (
+                    <Paper
+                      key={pId || partner.name}
+                      variant="outlined"
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 2,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 1,
+                        bgcolor: hasRejectedThisOrder
+                          ? '#FEF2F2'
+                          : isSelected
+                          ? '#F0FDF4'
+                          : '#FFFFFF',
+                        borderColor: hasRejectedThisOrder
+                          ? '#FCA5A5'
+                          : isSelected
+                          ? '#16A34A'
+                          : '#E5E7EB',
+                      }}
+                    >
+                      <Box sx={{ minWidth: 0 }}>
+                        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                          <Typography variant="body2" fontWeight={800}>
+                            {partner.name}
+                          </Typography>
+                          <Chip
+                            size="small"
+                            label={st.label}
+                            color={st.isOnline ? 'success' : 'default'}
+                            sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
+                          />
+                          {hasRejectedThisOrder && (
+                            <Chip
+                              size="small"
+                              label="Rejected This Order"
+                              color="error"
+                              sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
+                            />
+                          )}
+                        </Stack>
+                        <Typography variant="caption" color="text.secondary">
+                          {partner.phone || 'No phone'} • Shift: {partner.shift || 'Night'}
+                        </Typography>
+                      </Box>
+
+                      <Stack direction="row" spacing={0.75} sx={{ flexShrink: 0 }}>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          disabled={hasRejectedThisOrder}
+                          onClick={() =>
+                            setDeliveryModal((prev) => ({
+                              ...prev,
+                              mode: 'Self Delivery',
+                              partnerId: pId,
+                              partnerName: partner.name,
+                              partnerPhone: partner.phone || '',
+                            }))
+                          }
+                        >
+                          Select
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="contained"
+                          color="success"
+                          disabled={!st.isOnline || hasRejectedThisOrder}
+                          onClick={() => handleQuickAssignPartner(partner)}
+                        >
+                          Assign Now
+                        </Button>
+                      </Stack>
+                    </Paper>
+                  );
+                })}
+              </Stack>
+            )}
+
+            <Divider />
+
+            <Typography variant="caption" color="text.secondary" fontWeight={700}>
+              Manual / Selected Delivery Details
+            </Typography>
+            <Select
+              size="small"
+              value={deliveryModal.mode}
+              onChange={(e) => setDeliveryModal({ ...deliveryModal, mode: e.target.value })}
+            >
               <MenuItem value="Self Delivery">Self Delivery (In-House Rider)</MenuItem>
               <MenuItem value="Third-Party">Third-Party Partner</MenuItem>
             </Select>
-            <TextField size="small" label="Rider / Partner Name" value={deliveryModal.partnerName} onChange={(e) => setDeliveryModal({ ...deliveryModal, partnerName: e.target.value })} />
-            <TextField size="small" label="Rider Phone" value={deliveryModal.partnerPhone} onChange={(e) => setDeliveryModal({ ...deliveryModal, partnerPhone: e.target.value })} />
-            <TextField size="small" type="number" label="Delivery Charge (₹)" value={deliveryModal.deliveryCharge} onChange={(e) => setDeliveryModal({ ...deliveryModal, deliveryCharge: e.target.value })} />
+            <TextField
+              size="small"
+              label="Rider / Partner Name"
+              value={deliveryModal.partnerName}
+              onChange={(e) =>
+                setDeliveryModal({ ...deliveryModal, partnerId: '', partnerName: e.target.value })
+              }
+            />
+            <TextField
+              size="small"
+              label="Rider Phone"
+              value={deliveryModal.partnerPhone}
+              onChange={(e) => setDeliveryModal({ ...deliveryModal, partnerPhone: e.target.value })}
+            />
+            <TextField
+              size="small"
+              type="number"
+              label="Delivery Charge (₹)"
+              value={deliveryModal.deliveryCharge}
+              onChange={(e) =>
+                setDeliveryModal({ ...deliveryModal, deliveryCharge: e.target.value })
+              }
+            />
           </DialogContent>
           <DialogActions>
-            <Button onClick={() => setDeliveryModal({ ...deliveryModal, open: false })}>Cancel</Button>
-            <Button type="submit" variant="contained">Save Delivery</Button>
+            <Button onClick={() => setDeliveryModal((d) => ({ ...d, open: false }))}>Cancel</Button>
+            <Button type="submit" variant="contained">
+              Save Delivery
+            </Button>
           </DialogActions>
         </form>
       </Dialog>

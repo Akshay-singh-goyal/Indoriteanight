@@ -17,7 +17,7 @@ import {
 
 // Code-split Admin ERP so customer storefront (/) loads fast without heavy ERP bundle
 const AdminLogin = lazy(() => import('./pages/AdminLogin'));
-const AdminDashboardPanel = lazy(() => import('./pages/AdminDashboardPanel'));
+const AdminDashboardPanel = lazy(() => import('./pages/admin/AdminDashboardPanel'));
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
 
