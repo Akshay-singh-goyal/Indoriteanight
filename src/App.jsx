@@ -84,6 +84,18 @@ export default function App() {
     verifySession();
   }, [verifySession]);
 
+  // Ensure socket stays connected for live order & delivery partner events
+  useEffect(() => {
+    if (socket && !socket.connected) {
+      const token = getToken();
+      if (token) {
+        connectSocket(token);
+      } else if (typeof socket.connect === 'function') {
+        socket.connect();
+      }
+    }
+  }, [hasToken]);
+
   const isAuthenticated = Boolean(adminUser && hasToken);
 
   return (
@@ -94,6 +106,9 @@ export default function App() {
           <Routes>
             {/* Dedicated Customer Ordering Storefront */}
             <Route path="/" element={<CustomerStorefront />} />
+
+            {/* Dedicated Delivery Partner Portal */}
+            <Route path="/delivery-partner" element={<DeliveryPartnerDashboard />} />
 
             {/* Dedicated Admin Login Route */}
             <Route
@@ -131,8 +146,8 @@ export default function App() {
               }
             />
 
+            {/* Catch-all route MUST stay last */}
             <Route path="*" element={<Navigate to="/" replace />} />
-            <Route path="/delivery-partner" element={<DeliveryPartnerDashboard />} />
           </Routes>
         </Suspense>
 
