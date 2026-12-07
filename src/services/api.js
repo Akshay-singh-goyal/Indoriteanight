@@ -1,15 +1,54 @@
 import axios from 'axios';
 import { io } from 'socket.io-client';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || 'http://localhost:5000';
+const LIVE_BACKEND_ORIGIN = 'https://indoriteanight-backend-1.onrender.com'; // Apna live backend URL dalein
+const LOCAL_BACKEND_ORIGIN = 'http://localhost:5000';
+
+function resolveBackendOrigin() {
+  const envSocketUrl = import.meta?.env?.VITE_SOCKET_URL?.trim();
+  if (envSocketUrl) {
+    return envSocketUrl.replace(/\/+$/, '');
+  }
+
+  const envApiUrl = import.meta?.env?.VITE_API_URL?.trim();
+  if (envApiUrl) {
+    return envApiUrl.replace(/\/api\/?$/, '').replace(/\/+$/, '');
+  }
+
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return LOCAL_BACKEND_ORIGIN;
+    }
+  }
+
+  return LIVE_BACKEND_ORIGIN;
+}
+
+const BACKEND_ORIGIN = resolveBackendOrigin();
+const API_BASE =
+  import.meta?.env?.VITE_API_URL?.trim()?.replace(/\/+$/, '') ||
+  `${BACKEND_ORIGIN}/api`;
+const SOCKET_URL = BACKEND_ORIGIN;
+
 const TOKEN_KEY = 'ck_erp_token';
 const USER_KEY = 'ck_erp_user';
 
-export const getToken = () => localStorage.getItem(TOKEN_KEY) || '';
+export const getToken = () => {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+};
+
 export const setToken = (token) => {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
 };
 
 export const getStoredUser = () => {
@@ -22,18 +61,23 @@ export const getStoredUser = () => {
 };
 
 export const setStoredUser = (user) => {
-  if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
-  else localStorage.removeItem(USER_KEY);
+  try {
+    if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
+    else localStorage.removeItem(USER_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 };
 
 export const http = axios.create({
   baseURL: API_BASE,
-  timeout: 15000,
+  timeout: 20000,
 });
 
 http.interceptors.request.use((config) => {
   const token = getToken();
   if (token) {
+    config.headers = config.headers || {};
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
@@ -44,6 +88,7 @@ http.interceptors.response.use(
   (error) => {
     const message =
       error?.response?.data?.message ||
+      error?.response?.data?.error ||
       error?.message ||
       'Unable to reach Cloud Kitchen API server.';
     return Promise.reject(new Error(message));
@@ -52,23 +97,32 @@ http.interceptors.response.use(
 
 export const socket = io(SOCKET_URL, {
   autoConnect: false,
-  reconnectionAttempts: 10,
-  timeout: 7000,
+  transports: ['websocket', 'polling'],
+  reconnection: true,
+  reconnectionAttempts: Infinity,
+  reconnectionDelay: 1000,
+  reconnectionDelayMax: 5000,
+  timeout: 10000,
 });
 
 // Compatibility export in case any component imports { Socket }
 export { socket as Socket };
 
-let socketErrorAttached = false;
+let socketListenersAttached = false;
 
 export function connectSocket(token = getToken()) {
-  if (!socketErrorAttached) {
+  if (!socketListenersAttached) {
     socket.on('connect_error', (err) => {
       console.warn('Socket retrying:', err.message);
     });
-    socketErrorAttached = true;
+    socket.on('disconnect', (reason) => {
+      console.info('Socket disconnected:', reason);
+    });
+    socketListenersAttached = true;
   }
+
   socket.auth = token ? { token } : {};
+
   if (!socket.connected) {
     socket.connect();
   }

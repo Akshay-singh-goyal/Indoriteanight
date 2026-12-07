@@ -60,7 +60,6 @@ const CART_STORAGE_KEY = 'ck_customer_cart_v1';
 const CUSTOMER_PROFILE_STORAGE_KEY = 'ck_customer_profile_v1';
 const LAST_ORDER_STORAGE_KEY = 'ck_last_order_number_v1';
 
-
 // Chai & Kulhad Color Palette
 const CHAI_THEME = {
   bgCanvas: '#FDF8F2',
@@ -121,8 +120,6 @@ function getRiderDetails(order) {
   const vehicleNumber = d.vehicleNumber || legacy.vehicleNumber || '';
   const mode = d.mode || '';
   const tipAmount = Number(order.tipAmount ?? d.tipAmount ?? 0) || 0;
-  const [policyOpen, setPolicyOpen] = useState(false);
-
 
   if (!name && !phone && !vehicleNumber && tipAmount <= 0) return null;
   return { name, phone, vehicleNumber, mode, tipAmount };
@@ -270,7 +267,6 @@ function renderOrderPaymentAndStatusAlert(order, storeConfig) {
   );
 }
 
-
 export default function CustomerStorefront() {
   const [storeConfig, setStoreConfig] = useState(null);
   const [categories, setCategories] = useState([]);
@@ -322,9 +318,9 @@ export default function CustomerStorefront() {
   });
   const [trackedOrder, setTrackedOrder] = useState(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
+
   // Policy page modal state
   const [policyOpen, setPolicyOpen] = useState(false);
-
 
   const [toast, setToast] = useState({ open: false, severity: 'info', message: '' });
 
@@ -466,6 +462,17 @@ export default function CustomerStorefront() {
       socket.off('order:updated', handleOrderUpdate);
     };
   }, []);
+
+  const handleTrackedOrderLiveUpdate = (liveOrder) => {
+    if (!liveOrder) return;
+    setTrackedOrder(liveOrder);
+    if (
+      placedOrder &&
+      (liveOrder._id === placedOrder._id || liveOrder.orderNumber === placedOrder.orderNumber)
+    ) {
+      setPlacedOrder(liveOrder);
+    }
+  };
 
   const handleConfirmUpiPaid = async (targetOrder, { paymentRef = '', upiIdValue = '' } = {}) => {
     const orderObj = targetOrder || placedOrder;
@@ -641,11 +648,12 @@ export default function CustomerStorefront() {
     return Math.round(taxable * (gstPct / 100));
   }, [storeConfig, subtotal, discountAmount]);
 
-    const grandTotal = Math.max(0, subtotal - discountAmount + deliveryFee + taxAmount + cleanTip);
-    const MIN_ORDER_AMOUNT = 120;
-    const effectiveOrderAmount = Number(subtotal ?? grandTotal ?? 0);
-    const isBelowMinOrder = effectiveOrderAmount < MIN_ORDER_AMOUNT;
-    const amountShortForMinOrder = Math.max(0, MIN_ORDER_AMOUNT - effectiveOrderAmount);
+  const grandTotal = Math.max(0, subtotal - discountAmount + deliveryFee + taxAmount + cleanTip);
+  const MIN_ORDER_AMOUNT = 120;
+  const effectiveOrderAmount = Number(subtotal ?? grandTotal ?? 0);
+  const isBelowMinOrder = effectiveOrderAmount < MIN_ORDER_AMOUNT;
+  const amountShortForMinOrder = Math.max(0, MIN_ORDER_AMOUNT - effectiveOrderAmount);
+
   const handleApplyCoupon = async () => {
     if (!couponCode.trim()) return;
     try {
@@ -939,7 +947,10 @@ export default function CustomerStorefront() {
                 '&:hover': { bgcolor: '#FDEBD0' },
               }}
             >
-              <Badge badgeContent={totalCartItems} sx={{ '& .MuiBadge-badge': { bgcolor: CHAI_THEME.primary, color: '#fff' } }}>
+              <Badge
+                badgeContent={totalCartItems}
+                sx={{ '& .MuiBadge-badge': { bgcolor: CHAI_THEME.primary, color: '#fff' } }}
+              >
                 <ShoppingBag fontSize="small" />
               </Badge>
             </IconButton>
@@ -972,7 +983,8 @@ export default function CustomerStorefront() {
               Kadak Masala Chai aur Tazaa Nashta — Seedha Aapke Darwaze Par
             </Typography>
             <Typography variant="body2" sx={{ color: '#FFEDD5', mt: 0.5, opacity: 0.92 }}>
-              Min order ₹{MIN_ORDER_SUBTOTAL} • Free delivery above ₹{Number(storeConfig?.freeDeliveryThreshold || 199)}
+              Min order ₹{MIN_ORDER_SUBTOTAL} • Free delivery above ₹
+              {Number(storeConfig?.freeDeliveryThreshold || 199)}
             </Typography>
           </Box>
           <Button
@@ -1452,7 +1464,12 @@ export default function CustomerStorefront() {
                   <FormControlLabel
                     key={v.name}
                     value={v.name}
-                    control={<Radio size="small" sx={{ color: CHAI_THEME.primary, '&.Mui-checked': { color: CHAI_THEME.primary } }} />}
+                    control={
+                      <Radio
+                        size="small"
+                        sx={{ color: CHAI_THEME.primary, '&.Mui-checked': { color: CHAI_THEME.primary } }}
+                      />
+                    }
                     label={`${v.name} (+₹${Number(v.priceDelta || 0)})`}
                   />
                 ))}
@@ -1511,7 +1528,6 @@ export default function CustomerStorefront() {
       </Dialog>
 
       {/* Cart Drawer */}
-     {/* Cart Drawer */}
       <Drawer
         anchor="right"
         open={cartOpen}
@@ -1636,11 +1652,12 @@ export default function CustomerStorefront() {
                 flexShrink: 0,
               }}
             >
-            {isBelowMinOrder && (
+              {isBelowMinOrder && (
                 <Paper
                   elevation={0}
                   sx={{
                     p: 1.25,
+                    mb: 1.25,
                     borderRadius: 2,
                     bgcolor: '#FEF2F2',
                     border: '1px solid #FCA5A5',
@@ -1814,7 +1831,12 @@ export default function CustomerStorefront() {
 
               <Paper
                 elevation={0}
-                sx={{ p: 1.75, borderRadius: 2.5, bgcolor: CHAI_THEME.surfaceWarm, border: `1px solid ${CHAI_THEME.border}` }}
+                sx={{
+                  p: 1.75,
+                  borderRadius: 2.5,
+                  bgcolor: CHAI_THEME.surfaceWarm,
+                  border: `1px solid ${CHAI_THEME.border}`,
+                }}
               >
                 <Stack spacing={0.5}>
                   <Typography variant="body2">Subtotal: ₹{subtotal}</Typography>
@@ -1869,7 +1891,6 @@ export default function CustomerStorefront() {
       </Dialog>
 
       {/* Track Order Dialog */}
-   {/* Track Order Dialog */}
       <Dialog
         open={trackOpen}
         onClose={() => setTrackOpen(false)}

@@ -51,9 +51,6 @@ export default function App() {
     setStoredUser(null);
     setHasToken(false);
     setAdminUser(null);
-    if (socket?.connected) {
-      socket.disconnect();
-    }
   }, []);
 
   const verifySession = useCallback(async () => {
@@ -84,15 +81,14 @@ export default function App() {
     verifySession();
   }, [verifySession]);
 
-  // Ensure socket stays connected for live order & delivery partner events
+  // Ensure shared socket stays connected for storefront, support chat & delivery partner
   useEffect(() => {
-    if (socket && !socket.connected) {
-      const token = getToken();
-      if (token) {
-        connectSocket(token);
-      } else if (typeof socket.connect === 'function') {
-        socket.connect();
-      }
+    if (!socket) return;
+    const token = getToken();
+    if (token) {
+      connectSocket(token);
+    } else if (!socket.connected && typeof socket.connect === 'function') {
+      socket.connect();
     }
   }, [hasToken]);
 

@@ -29,6 +29,15 @@ const FOOTER_THEME = {
   inkMuted: '#6F4E37',
 };
 
+function normalizeHref(url, fallback = '/') {
+  const value = String(url || '').trim();
+  if (!value) return fallback;
+  if (value.startsWith('/') || /^https?:\/\//i.test(value)) {
+    return value;
+  }
+  return `https://${value}`;
+}
+
 export default function StoreFooter({
   onOpenPolicy,
   instagramUrl = 'https://instagram.com/',
@@ -36,6 +45,13 @@ export default function StoreFooter({
   websiteUrl = '/',
   deliveryPartnerUrl = '/delivery-partner',
 }) {
+  const safeInstagram = normalizeHref(instagramUrl, 'https://instagram.com/');
+  const safeWhatsapp = normalizeHref(whatsappUrl, 'https://wa.me/919999999999');
+  const safeWebsite = normalizeHref(websiteUrl, '/');
+  const safeDeliveryPartner = normalizeHref(deliveryPartnerUrl, '/delivery-partner');
+
+  const isExternalPartner = /^https?:\/\//i.test(safeDeliveryPartner);
+
   const handlePolicyClick = (e) => {
     if (onOpenPolicy) {
       e.preventDefault();
@@ -110,9 +126,9 @@ export default function StoreFooter({
               size="small"
               variant="outlined"
               component="a"
-              href={deliveryPartnerUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+              href={safeDeliveryPartner}
+              target={isExternalPartner ? '_blank' : undefined}
+              rel={isExternalPartner ? 'noopener noreferrer' : undefined}
               startIcon={<Bike size={15} />}
               sx={{
                 borderColor: FOOTER_THEME.primary,
@@ -127,7 +143,7 @@ export default function StoreFooter({
                 },
               }}
             >
-              Become a ITN Delivery Partner
+              Become an ITN Delivery Partner
             </Button>
 
             <Link
@@ -156,7 +172,7 @@ export default function StoreFooter({
             <IconButton
               size="small"
               component="a"
-              href={instagramUrl}
+              href={safeInstagram}
               target="_blank"
               rel="noopener noreferrer"
               aria-label="Instagram"
@@ -173,7 +189,7 @@ export default function StoreFooter({
             <IconButton
               size="small"
               component="a"
-              href={whatsappUrl}
+              href={safeWhatsapp}
               target="_blank"
               rel="noopener noreferrer"
               aria-label="WhatsApp"
@@ -190,7 +206,9 @@ export default function StoreFooter({
             <IconButton
               size="small"
               component="a"
-              href={websiteUrl}
+              href={safeWebsite}
+              target={/^https?:\/\//i.test(safeWebsite) ? '_blank' : undefined}
+              rel={/^https?:\/\//i.test(safeWebsite) ? 'noopener noreferrer' : undefined}
               aria-label="Storefront Home"
               sx={{
                 bgcolor: FOOTER_THEME.warmSurface,
