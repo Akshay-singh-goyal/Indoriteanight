@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Box, Paper, Typography, Stack, Chip } from '@mui/material';
+import { Paper, Typography, Stack, Chip } from '@mui/material';
 import { Clock, Bike } from 'lucide-react';
 import { io } from 'socket.io-client';
 
@@ -80,7 +80,10 @@ export default function CustomerOrderTrackerBox({ order, onOrderLiveUpdate }) {
       </Stack>
 
       {order.rider?.name && (
-        <Typography variant="caption" sx={{ display: 'block', mt: 0.75, color: '#29150A', fontWeight: 700 }}>
+        <Typography
+          variant="caption"
+          sx={{ display: 'block', mt: 0.75, color: '#29150A', fontWeight: 700 }}
+        >
           Delivery Partner: {order.rider.name}{' '}
           {order.rider.phone ? `(${order.rider.phone})` : ''}
         </Typography>

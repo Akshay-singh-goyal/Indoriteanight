@@ -52,7 +52,7 @@ import BannerAndStoriesSection from '../components/BannerAndStoriesSection';
 import DirectUpiPaymentModal from '../components/DirectUpiPaymentModal';
 import StoreFooter from '../components/StoreFooter';
 import RefundPolicyPage from './RefundPolicyPage';
-import CustomerOrderTrackerBox from '../components/CustomerOrderTrackerBox';
+import CustomerOrderTrackerBox from './CustomerOrderTrackerBox';
 
 const MIN_ORDER_SUBTOTAL = 120;
 const TIP_PRESETS = [0, 10, 20, 30, 50];
