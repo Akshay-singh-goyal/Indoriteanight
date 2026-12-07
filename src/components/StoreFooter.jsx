@@ -118,6 +118,15 @@ export default function StoreFooter({
                 cursor: 'pointer',
               }}
             >
+              <Button
+  variant="outlined"
+  component="a"
+  href="/delivery-partner"
+  target="_blank"
+  rel="noopener noreferrer"
+>
+  Become a ITN Delivery Partner
+</Button>
               <FileText size={14} />
               Cancellation &amp; Refund Policy
             </Link>

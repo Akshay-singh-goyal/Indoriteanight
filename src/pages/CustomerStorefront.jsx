@@ -52,6 +52,7 @@ import BannerAndStoriesSection from '../components/BannerAndStoriesSection';
 import DirectUpiPaymentModal from '../components/DirectUpiPaymentModal';
 import StoreFooter from '../components/StoreFooter';
 import RefundPolicyPage from './RefundPolicyPage';
+import CustomerOrderTrackerBox from '../components/CustomerOrderTrackerBox';
 
 const MIN_ORDER_SUBTOTAL = 120;
 const TIP_PRESETS = [0, 10, 20, 30, 50];
@@ -1868,6 +1869,7 @@ export default function CustomerStorefront() {
       </Dialog>
 
       {/* Track Order Dialog */}
+    {/* Track Order Dialog */}
       <Dialog
         open={trackOpen}
         onClose={() => setTrackOpen(false)}
@@ -1889,7 +1891,11 @@ export default function CustomerStorefront() {
               type="submit"
               variant="contained"
               disabled={trackingLoading}
-              sx={{ bgcolor: CHAI_THEME.primary, fontWeight: 700, '&:hover': { bgcolor: CHAI_THEME.primaryHover } }}
+              sx={{
+                bgcolor: CHAI_THEME.primary,
+                fontWeight: 700,
+                '&:hover': { bgcolor: CHAI_THEME.primaryHover },
+              }}
             >
               {trackingLoading ? 'Searching...' : 'Track'}
             </Button>
@@ -1911,7 +1917,14 @@ export default function CustomerStorefront() {
               <Typography variant="body2" sx={{ mt: 0.5, color: CHAI_THEME.inkMuted }}>
                 Total: <strong>₹{trackedOrder.totalAmount}</strong> ({trackedOrder.paymentMethod})
               </Typography>
+
               {renderOrderPaymentAndStatusAlert(trackedOrder, storeConfig)}
+
+              <CustomerOrderTrackerBox
+                order={trackedOrder}
+                onOrderLiveUpdate={(updatedOrder) => setTrackedOrder(updatedOrder)}
+              />
+
               {trackedRider && (trackedRider.name || trackedRider.phone) && (
                 <Typography variant="body2" sx={{ mt: 1, fontWeight: 700, color: CHAI_THEME.ink }}>
                   Rider: {trackedRider.name || 'Assigned'}{' '}
@@ -1946,7 +1959,8 @@ export default function CustomerStorefront() {
           }
         />
       )}
-        {/* Cancellation & Refund Policy Dialog */}
+
+      {/* Cancellation & Refund Policy Dialog */}
       <Dialog
         open={policyOpen}
         onClose={() => setPolicyOpen(false)}
@@ -1966,17 +1980,14 @@ export default function CustomerStorefront() {
           {toast.message}
         </Alert>
       </Snackbar>
-       {/* Storefront Footer */}
-        <StoreFooter
-          onOpenPolicy={() => setPolicyOpen(true)}
-          instagramUrl={storeConfig?.instagramUrl || 'https://www.instagram.com/'}
-          whatsappUrl={storeConfig?.whatsappUrl || 'https://wa.me/916263615262'}
-          websiteUrl="/https://indoriteanight.vercel.app"
-        />
 
+      {/* Storefront Footer */}
+      <StoreFooter
+        onOpenPolicy={() => setPolicyOpen(true)}
+        instagramUrl={storeConfig?.instagramUrl || 'https://www.instagram.com/'}
+        whatsappUrl={storeConfig?.whatsappUrl || 'https://wa.me/916263615262'}
+        websiteUrl={storeConfig?.websiteUrl || 'https://indoriteanight.vercel.app'}
+      />
     </Box>
   );
 }
-
-
-     

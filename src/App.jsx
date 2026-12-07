@@ -4,6 +4,7 @@ import { ThemeProvider, CssBaseline, Box, CircularProgress, Typography } from '@
 import { kitchenTheme } from './theme/muiTheme';
 import CustomerStorefront from './pages/CustomerStorefront';
 import FloatingSupportChat from './pages/FloatingSupportChat';
+import DeliveryPartnerDashboard from './components/DeliveryPartnerDashboard';
 import {
   erpApi,
   socket,
@@ -131,6 +132,7 @@ export default function App() {
             />
 
             <Route path="*" element={<Navigate to="/" replace />} />
+            <Route path="/delivery-partner" element={<DeliveryPartnerDashboard />} />
           </Routes>
         </Suspense>
 
