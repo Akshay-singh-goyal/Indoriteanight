@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Box,
   Paper,
@@ -9,7 +9,6 @@ import {
   TextField,
   MenuItem,
   Switch,
-  FormControlLabel,
   Dialog,
   DialogTitle,
   DialogContent,
@@ -125,6 +124,13 @@ function isCodOrder(order) {
   return pm === 'COD' || pm === 'CASH' || pm === 'CASH ON DELIVERY';
 }
 
+function getOrderCollectionType(order) {
+  if (!isCodOrder(order)) return 'PREPAID';
+  const ps = String(order?.paymentStatus || '').trim().toUpperCase();
+  if (ps.includes('UPI') || ps.includes('QR')) return 'COD_UPI_QR';
+  return 'COD_CASH';
+}
+
 function extractUpiId(rawValue) {
   if (!rawValue) return '';
   const match = String(rawValue).match(/[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+/);
@@ -135,7 +141,6 @@ function unwrapResponseData(res) {
   return res?.data?.success !== undefined ? res.data : res?.data || res;
 }
 
-// Built-in Web Audio API Loud Ringing Bell (No external MP3 needed)
 function playAlarmChime(audioCtxRef) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -193,6 +198,7 @@ export default function DeliveryPartnerDashboard() {
 
   const [activeOrders, setActiveOrders] = useState([]);
   const [historyOrders, setHistoryOrders] = useState([]);
+  const [codSummary, setCodSummary] = useState(null);
   const [notices, setNotices] = useState([]);
   const [tabIndex, setTabIndex] = useState(0);
   const [socketConnected, setSocketConnected] = useState(false);
@@ -223,6 +229,64 @@ export default function DeliveryPartnerDashboard() {
   const onlineNow = isPartnerOnline(partner);
   const hasIncompleteOrders = activeOrders.length > 0;
   const pendingIncomingOrder = activeOrders.find((o) => o.deliveryStage === 'Assigned');
+
+  // Calculate COD collection summary (prefers backend codSummary if provided, otherwise computes from historyOrders)
+  const codStats = useMemo(() => {
+    if (codSummary && typeof codSummary === 'object') {
+      return {
+        totalCodCash: Number(codSummary.totalCodCash || 0),
+        totalCodUpi: Number(codSummary.totalCodUpi || 0),
+        totalCodAll: Number(codSummary.totalCodAll || 0),
+        todayCodCash: Number(codSummary.todayCodCash || 0),
+        todayCodAll: Number(codSummary.todayCodAll || 0),
+        codOrdersCount: Number(codSummary.codOrdersCount || 0),
+      };
+    }
+
+    const todayKey = new Date().toDateString();
+    let totalCodCash = 0;
+    let totalCodUpi = 0;
+    let todayCodCash = 0;
+    let todayCodAll = 0;
+    let codOrdersCount = 0;
+
+    for (const ord of historyOrders || []) {
+      const isDelivered =
+        ord.deliveryStage === 'Delivered' || String(ord.status || '').toLowerCase() === 'delivered';
+      const assignedMatches =
+        !ord.assignedPartnerId || !partnerId || String(ord.assignedPartnerId) === partnerId;
+      if (!isDelivered || !assignedMatches || !isCodOrder(ord)) continue;
+
+      const amt = Number(ord.totalAmount || 0);
+      const kind = getOrderCollectionType(ord);
+      const deliveredDate = new Date(
+        ord.delivery?.deliveredAt || ord.updatedAt || ord.createdAt || Date.now()
+      );
+      const isToday = !Number.isNaN(deliveredDate.getTime()) && deliveredDate.toDateString() === todayKey;
+
+      codOrdersCount += 1;
+      if (kind === 'COD_UPI_QR') {
+        totalCodUpi += amt;
+      } else {
+        totalCodCash += amt;
+        if (isToday) todayCodCash += amt;
+      }
+      if (isToday) todayCodAll += amt;
+    }
+
+    const backendCash = Number(partner?.totalCodCollected || 0);
+    const finalCash = Math.max(totalCodCash, backendCash);
+    const finalUpi = Math.max(totalCodUpi, Number(partner?.totalCodUpiCollected || 0));
+
+    return {
+      totalCodCash: finalCash,
+      totalCodUpi: finalUpi,
+      totalCodAll: finalCash + finalUpi,
+      todayCodCash,
+      todayCodAll,
+      codOrdersCount,
+    };
+  }, [codSummary, historyOrders, partnerId, partner?.totalCodCollected, partner?.totalCodUpiCollected]);
 
   useEffect(() => {
     if (!pendingIncomingOrder) return;
@@ -301,6 +365,9 @@ export default function DeliveryPartnerDashboard() {
         setActiveOrders(data.activeOrders || []);
         setHistoryOrders(data.historyOrders || []);
         setNotices(data.notices || []);
+        if (data.codSummary) {
+          setCodSummary(data.codSummary);
+        }
       }
     } catch {
       // silent background sync failure
@@ -517,10 +584,16 @@ export default function DeliveryPartnerDashboard() {
     }
   };
 
-  const handleToggleOnline = async (checked) => {
-    if (!partnerId || statusUpdatingRef.current) return;
+  const handleToggleOnline = async (nextChecked) => {
+    const checked = typeof nextChecked === 'boolean' ? nextChecked : !onlineNow;
 
-    // Rule: Jab tak saare active orders complete na ho jayein, rider offline nahi ja sakta
+    if (!partnerId) {
+      setBannerAlert('Partner ID missing hai. Profile -> Logout karke dubara login karein.');
+      return;
+    }
+
+    if (statusUpdatingRef.current) return;
+
     if (!checked && activeOrders.length > 0) {
       setBannerAlert(
         `Aapke paas abhi ${activeOrders.length} active order pending/running hai. Jab tak saare orders complete nahi ho jaate, aap OFFLINE nahi ja sakte.`
@@ -544,7 +617,7 @@ export default function DeliveryPartnerDashboard() {
       try {
         res = await http.patch(`/delivery-partners/${partnerId}/status`, payload);
       } catch (primaryErr) {
-        if (String(primaryErr?.message || '').includes('404')) {
+        if (primaryErr?.status === 404 || String(primaryErr?.message || '').includes('404')) {
           res = await http.patch(`/erp/delivery-partners/${partnerId}/status`, payload);
         } else {
           throw primaryErr;
@@ -561,26 +634,15 @@ export default function DeliveryPartnerDashboard() {
         throw new Error(data?.message || 'Status update reject ho gaya.');
       }
 
-      if (updatedPartner) {
-        setPartner((prev) => ({
-          ...(prev || {}),
-          ...updatedPartner,
-          isOnline:
-            updatedPartner.isOnline !== undefined
-              ? isPartnerOnline(updatedPartner)
-              : Boolean(checked),
-        }));
-      } else {
-        setPartner((prev) =>
-          prev
-            ? {
-                ...prev,
-                isOnline: Boolean(checked),
-                onlineStatus: checked ? 'Online' : 'Offline',
-              }
-            : prev
-        );
-      }
+      setPartner((prev) => ({
+        ...(prev || {}),
+        ...(updatedPartner || {}),
+        isOnline:
+          updatedPartner?.isOnline !== undefined
+            ? isPartnerOnline(updatedPartner)
+            : Boolean(checked),
+        onlineStatus: checked ? 'Online' : 'Offline',
+      }));
 
       setStatusNotice(
         checked
@@ -657,6 +719,7 @@ export default function DeliveryPartnerDashboard() {
     setPartner(null);
     setActiveOrders([]);
     setHistoryOrders([]);
+    setCodSummary(null);
   };
 
   // ==================== REGISTRATION / LOGIN SCREEN ====================
@@ -874,7 +937,7 @@ export default function DeliveryPartnerDashboard() {
   // ==================== MAIN RIDER DASHBOARD ====================
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: RIDER_THEME.canvas, pb: 5 }}>
-      {/* Top Header with Online/Offline Toggle, Live Socket Badge, Profile & Emergency Call */}
+      {/* Top Header */}
       <Paper
         elevation={0}
         sx={{
@@ -911,53 +974,55 @@ export default function DeliveryPartnerDashboard() {
                 </Stack>
                 <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted }}>
                   {partner.vehicleType} {partner.vehicleNumber ? `• ${partner.vehicleNumber}` : ''} •
-                  Delivered: {partner.totalDeliveredCount || 0} | Earned: ₹{partner.totalEarnings || 0}
+                  Delivered: {partner.totalDeliveredCount || 0} | Earned: ₹{partner.totalEarnings || 0} |
+                  COD Cash: ₹{codStats.totalCodCash}
                 </Typography>
               </Box>
             </Stack>
 
             <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-              <Paper
-                elevation={0}
+              <Button
+                type="button"
+                variant="outlined"
+                disabled={statusUpdating}
+                onClick={() => handleToggleOnline(!onlineNow)}
                 sx={{
                   px: 1.25,
-                  py: 0.25,
+                  py: 0.35,
                   borderRadius: 99,
+                  textTransform: 'none',
                   bgcolor: onlineNow ? '#DCFCE7' : '#FEE2E2',
-                  border: `1px solid ${onlineNow ? '#86EFAC' : '#FCA5A5'}`,
+                  borderColor: onlineNow ? '#86EFAC' : '#FCA5A5',
+                  color: onlineNow ? '#166534' : '#991B1B',
+                  '&:hover': {
+                    bgcolor: onlineNow ? '#BBF7D0' : '#FECACA',
+                    borderColor: onlineNow ? '#4ADE80' : '#F87171',
+                  },
                 }}
               >
-                <FormControlLabel
-                  sx={{ m: 0 }}
-                  control={
-                    <Switch
-                      size="small"
-                      color="success"
-                      disabled={statusUpdating}
-                      checked={onlineNow}
-                      onChange={(e) => handleToggleOnline(e.target.checked)}
-                    />
-                  }
-                  label={
-                    <Stack direction="row" spacing={0.5} alignItems="center">
-                      <Typography
-                        variant="caption"
-                        fontWeight={800}
-                        sx={{ color: onlineNow ? '#166534' : '#991B1B' }}
-                      >
-                        {statusUpdating ? 'UPDATING...' : onlineNow ? 'ONLINE' : 'OFFLINE'}
-                      </Typography>
-                      {onlineNow && hasIncompleteOrders && (
-                        <Tooltip title="Active orders complete karne tak locked">
-                          <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center' }}>
-                            <Lock size={12} color="#166534" />
-                          </Box>
-                        </Tooltip>
-                      )}
-                    </Stack>
-                  }
-                />
-              </Paper>
+                <Stack direction="row" spacing={0.5} alignItems="center">
+                  <Switch
+                    size="small"
+                    color="success"
+                    checked={onlineNow}
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      handleToggleOnline(e.target.checked);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                  <Typography variant="caption" fontWeight={800}>
+                    {statusUpdating ? 'UPDATING...' : onlineNow ? 'ONLINE' : 'OFFLINE'}
+                  </Typography>
+                  {onlineNow && hasIncompleteOrders && (
+                    <Tooltip title="Active orders complete karne tak locked">
+                      <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center' }}>
+                        <Lock size={12} color="#166534" />
+                      </Box>
+                    </Tooltip>
+                  )}
+                </Stack>
+              </Button>
 
               <Button
                 size="small"
@@ -990,6 +1055,108 @@ export default function DeliveryPartnerDashboard() {
       </Paper>
 
       <Box sx={{ maxWidth: 960, mx: 'auto', px: { xs: 1.5, sm: 2.5 }, pt: 2 }}>
+        {/* Summary Cards: COD Cash Collected, COD UPI QR, Earnings, Deliveries */}
+        <Box
+          sx={{
+            display: 'grid',
+            gridTemplateColumns: { xs: '1fr 1fr', sm: 'repeat(4, 1fr)' },
+            gap: 1.25,
+            mb: 2,
+          }}
+        >
+          <Paper
+            elevation={0}
+            sx={{
+              p: 1.5,
+              borderRadius: 3,
+              bgcolor: '#FFFBEB',
+              border: '1px solid #FDE68A',
+            }}
+          >
+            <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.4 }}>
+              <Wallet size={15} color="#B45309" />
+              <Typography variant="caption" fontWeight={800} sx={{ color: '#92400E' }}>
+                COD Cash Liya
+              </Typography>
+            </Stack>
+            <Typography variant="h6" fontWeight={900} sx={{ color: '#78350F', lineHeight: 1.15 }}>
+              ₹{codStats.totalCodCash.toLocaleString('en-IN')}
+            </Typography>
+            <Typography variant="caption" sx={{ color: '#92400E' }}>
+              Aaj: ₹{codStats.todayCodCash.toLocaleString('en-IN')}
+            </Typography>
+          </Paper>
+
+          <Paper
+            elevation={0}
+            sx={{
+              p: 1.5,
+              borderRadius: 3,
+              bgcolor: '#EFF6FF',
+              border: '1px solid #BFDBFE',
+            }}
+          >
+            <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.4 }}>
+              <QrCode size={15} color="#1D4ED8" />
+              <Typography variant="caption" fontWeight={800} sx={{ color: '#1E40AF' }}>
+                COD via UPI QR
+              </Typography>
+            </Stack>
+            <Typography variant="h6" fontWeight={900} sx={{ color: '#1E3A8A', lineHeight: 1.15 }}>
+              ₹{codStats.totalCodUpi.toLocaleString('en-IN')}
+            </Typography>
+            <Typography variant="caption" sx={{ color: '#1E40AF' }}>
+              Total COD: ₹{codStats.totalCodAll.toLocaleString('en-IN')}
+            </Typography>
+          </Paper>
+
+          <Paper
+            elevation={0}
+            sx={{
+              p: 1.5,
+              borderRadius: 3,
+              bgcolor: '#ECFDF5',
+              border: '1px solid #A7F3D0',
+            }}
+          >
+            <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.4 }}>
+              <IndianRupee size={15} color="#047857" />
+              <Typography variant="caption" fontWeight={800} sx={{ color: '#065F46' }}>
+                Your Earnings
+              </Typography>
+            </Stack>
+            <Typography variant="h6" fontWeight={900} sx={{ color: '#064E3B', lineHeight: 1.15 }}>
+              ₹{Number(partner.totalEarnings || 0).toLocaleString('en-IN')}
+            </Typography>
+            <Typography variant="caption" sx={{ color: '#065F46' }}>
+              Rider Payout Total
+            </Typography>
+          </Paper>
+
+          <Paper
+            elevation={0}
+            sx={{
+              p: 1.5,
+              borderRadius: 3,
+              bgcolor: RIDER_THEME.surface,
+              border: `1px solid ${RIDER_THEME.border}`,
+            }}
+          >
+            <Stack direction="row" spacing={0.75} alignItems="center" sx={{ mb: 0.4 }}>
+              <PackageCheck size={15} color={RIDER_THEME.primary} />
+              <Typography variant="caption" fontWeight={800} sx={{ color: RIDER_THEME.inkMuted }}>
+                Delivered Orders
+              </Typography>
+            </Stack>
+            <Typography variant="h6" fontWeight={900} sx={{ color: RIDER_THEME.ink, lineHeight: 1.15 }}>
+              {partner.totalDeliveredCount || 0}
+            </Typography>
+            <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted }}>
+              COD Orders: {codStats.codOrdersCount}
+            </Typography>
+          </Paper>
+        </Box>
+
         {/* Incoming Order Ringing Bell Banner */}
         {pendingIncomingOrder && (
           <Paper
@@ -1591,9 +1758,42 @@ export default function DeliveryPartnerDashboard() {
           </Stack>
         )}
 
-        {/* TAB 2: ORDER HISTORY */}
+        {/* TAB 2: ORDER HISTORY & COD COLLECTION DETAILS */}
         {tabIndex === 2 && (
           <Stack spacing={1.5}>
+            <Paper
+              elevation={0}
+              sx={{
+                p: 1.75,
+                borderRadius: 3,
+                bgcolor: '#FFFBEB',
+                border: '1px solid #FDE68A',
+              }}
+            >
+              <Stack
+                direction={{ xs: 'column', sm: 'row' }}
+                justifyContent="space-between"
+                alignItems={{ xs: 'flex-start', sm: 'center' }}
+                spacing={1}
+              >
+                <Box>
+                  <Typography variant="subtitle2" fontWeight={800} sx={{ color: '#92400E' }}>
+                    COD Payment Collection Summary ({codStats.codOrdersCount} COD orders)
+                  </Typography>
+                  <Typography variant="caption" sx={{ color: '#78350F' }}>
+                    Cash in Hand: <strong>₹{codStats.totalCodCash}</strong> • UPI QR:{' '}
+                    <strong>₹{codStats.totalCodUpi}</strong> • Aaj Total COD:{' '}
+                    <strong>₹{codStats.todayCodAll}</strong>
+                  </Typography>
+                </Box>
+                <Chip
+                  icon={<Wallet size={14} />}
+                  label={`Total COD Liya: ₹${codStats.totalCodAll}`}
+                  sx={{ bgcolor: '#FEF3C7', color: '#78350F', fontWeight: 800 }}
+                />
+              </Stack>
+            </Paper>
+
             {historyOrders.length === 0 ? (
               <Paper
                 elevation={0}
@@ -1610,35 +1810,69 @@ export default function DeliveryPartnerDashboard() {
                 </Typography>
               </Paper>
             ) : (
-              historyOrders.map((h) => (
-                <Paper
-                  key={h._id}
-                  elevation={0}
-                  sx={{
-                    p: 1.75,
-                    borderRadius: 3,
-                    bgcolor: RIDER_THEME.surface,
-                    border: `1px solid ${RIDER_THEME.border}`,
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                  }}
-                >
-                  <Box>
-                    <Typography variant="subtitle2" fontWeight={800} sx={{ color: RIDER_THEME.ink }}>
-                      Order #{h.orderNumber} — {getCustomerName(h)}
-                    </Typography>
-                    <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted }}>
-                      {getCustomerAddress(h)} • Stage: {h.deliveryStage}
-                    </Typography>
-                  </Box>
-                  <Chip
-                    size="small"
-                    label={`Payout ₹${h.riderPayout || 30}`}
-                    sx={{ bgcolor: '#DCFCE7', color: '#166534', fontWeight: 800 }}
-                  />
-                </Paper>
-              ))
+              historyOrders.map((h) => {
+                const collectionType = getOrderCollectionType(h);
+                const orderAmount = Number(h.totalAmount || 0);
+                return (
+                  <Paper
+                    key={h._id}
+                    elevation={0}
+                    sx={{
+                      p: 1.75,
+                      borderRadius: 3,
+                      bgcolor: RIDER_THEME.surface,
+                      border: `1px solid ${RIDER_THEME.border}`,
+                    }}
+                  >
+                    <Stack
+                      direction={{ xs: 'column', sm: 'row' }}
+                      justifyContent="space-between"
+                      alignItems={{ xs: 'flex-start', sm: 'center' }}
+                      spacing={1}
+                    >
+                      <Box>
+                        <Typography variant="subtitle2" fontWeight={800} sx={{ color: RIDER_THEME.ink }}>
+                          Order #{h.orderNumber} — {getCustomerName(h)}
+                        </Typography>
+                        <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted }}>
+                          {getCustomerAddress(h)} • Stage: {h.deliveryStage}
+                        </Typography>
+                      </Box>
+
+                      <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+                        {collectionType === 'COD_CASH' && (
+                          <Chip
+                            size="small"
+                            icon={<Wallet size={13} />}
+                            label={`COD Cash Liya: ₹${orderAmount}`}
+                            sx={{ bgcolor: '#FEF3C7', color: '#92400E', fontWeight: 800 }}
+                          />
+                        )}
+                        {collectionType === 'COD_UPI_QR' && (
+                          <Chip
+                            size="small"
+                            icon={<QrCode size={13} />}
+                            label={`COD UPI QR: ₹${orderAmount}`}
+                            sx={{ bgcolor: '#DBEAFE', color: '#1E40AF', fontWeight: 800 }}
+                          />
+                        )}
+                        {collectionType === 'PREPAID' && (
+                          <Chip
+                            size="small"
+                            label={`Online Paid: ₹${orderAmount}`}
+                            sx={{ bgcolor: '#F3F4F6', color: '#374151', fontWeight: 700 }}
+                          />
+                        )}
+                        <Chip
+                          size="small"
+                          label={`Payout ₹${h.riderPayout || 30}`}
+                          sx={{ bgcolor: '#DCFCE7', color: '#166534', fontWeight: 800 }}
+                        />
+                      </Stack>
+                    </Stack>
+                  </Paper>
+                );
+              })
             )}
           </Stack>
         )}
@@ -1783,6 +2017,12 @@ export default function DeliveryPartnerDashboard() {
             </Typography>
             <Typography variant="body2">
               <strong>Total Earnings:</strong> ₹{partner.totalEarnings || 0}
+            </Typography>
+            <Typography variant="body2">
+              <strong>COD Cash Collected:</strong> ₹{codStats.totalCodCash} (Aaj: ₹{codStats.todayCodCash})
+            </Typography>
+            <Typography variant="body2">
+              <strong>COD via UPI QR:</strong> ₹{codStats.totalCodUpi}
             </Typography>
           </Stack>
         </DialogContent>

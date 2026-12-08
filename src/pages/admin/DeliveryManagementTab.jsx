@@ -24,7 +24,14 @@ import {
   TextField,
   IconButton,
 } from '@mui/material';
-import { Add, Delete } from '@mui/icons-material';
+import {
+  Add,
+  Delete,
+  AccountBalanceWallet,
+  Payments,
+  QrCode2,
+  LocalShipping,
+} from '@mui/icons-material';
 import {
   getPartnerOnlineState,
   isOrderDeliveryRejected,
@@ -33,6 +40,209 @@ import {
   getLastRejectionLog,
 } from './adminConstants';
 import { deliverySystemApi } from './deliverySystemApi';
+
+function formatInr(value) {
+  return `₹${Number(value || 0).toLocaleString('en-IN')}`;
+}
+
+function isSameLocalDay(dateInput) {
+  if (!dateInput) return false;
+  const d = new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return false;
+  const now = new Date();
+  return (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  );
+}
+
+function isCodPayment(order) {
+  const pm = String(order?.paymentMethod || '').trim().toUpperCase();
+  return pm === 'COD' || pm === 'CASH' || pm === 'CASH ON DELIVERY';
+}
+
+function getOrderCodCollectionInfo(order) {
+  const isCod = isCodPayment(order);
+  const amount = Number(order?.totalAmount || 0);
+  const isDelivered =
+    order?.deliveryStage === 'Delivered' || order?.status === 'Delivered';
+
+  if (!isCod) {
+    return {
+      isCod: false,
+      isDelivered,
+      mode: 'PREPAID',
+      label: order?.paymentStatus === 'Paid' ? 'Online Paid' : order?.paymentMethod || 'Online',
+      amount,
+      collectedAt: order?.delivery?.deliveredAt || order?.updatedAt,
+    };
+  }
+
+  const logs = Array.isArray(order?.deliveryLogs) ? order.deliveryLogs : [];
+  const deliveredLog = [...logs].reverse().find((l) => l?.stage === 'Delivered');
+
+  const rawMethod = String(
+    order?.paymentCollectionMethod ||
+      order?.codCollectionMethod ||
+      order?.paymentMeta?.collectionMethod ||
+      deliveredLog?.paymentCollectionMethod ||
+      ''
+  )
+    .trim()
+    .toUpperCase();
+
+  const rawNote = String(deliveredLog?.note || '').toLowerCase();
+  const rawPayStatus = String(order?.paymentStatus || '').toLowerCase();
+  const collectedAt =
+    order?.delivery?.deliveredAt ||
+    deliveredLog?.timestamp ||
+    order?.updatedAt ||
+    order?.createdAt;
+
+  if (!isDelivered) {
+    return {
+      isCod: true,
+      isDelivered: false,
+      mode: 'PENDING',
+      label: 'COD Pending',
+      amount,
+      collectedAt,
+    };
+  }
+
+  if (
+    rawMethod === 'UPI_QR' ||
+    rawMethod === 'UPI' ||
+    rawMethod === 'QR' ||
+    rawNote.includes('upi') ||
+    rawNote.includes('qr') ||
+    rawNote.includes('online payment received') ||
+    rawPayStatus.includes('upi') ||
+    rawPayStatus.includes('qr')
+  ) {
+    return {
+      isCod: true,
+      isDelivered: true,
+      mode: 'UPI_QR',
+      label: 'COD UPI QR',
+      amount,
+      collectedAt,
+    };
+  }
+
+  return {
+    isCod: true,
+    isDelivered: true,
+    mode: 'CASH',
+    label: 'COD Cash Liya',
+    amount,
+    collectedAt,
+  };
+}
+
+function doesOrderBelongToPartner(order, partner) {
+  if (!order || !partner) return false;
+  const pid = String(partner._id || partner.id || '');
+  const pPhone = String(partner.phone || '').replace(/\D/g, '').slice(-10);
+  const pName = String(partner.name || '').trim().toLowerCase();
+
+  const assignedId = String(
+    order.assignedPartnerId || order.rider?.partnerId || order.delivery?.partnerId || ''
+  );
+  if (pid && assignedId && pid === assignedId) return true;
+
+  const logs = Array.isArray(order.deliveryLogs) ? order.deliveryLogs : [];
+  const deliveredLog = [...logs].reverse().find((l) => l?.stage === 'Delivered');
+  if (pid && deliveredLog?.partnerId && String(deliveredLog.partnerId) === pid) {
+    return true;
+  }
+
+  const riderPhone = String(order.rider?.phone || order.delivery?.partnerPhone || '')
+    .replace(/\D/g, '')
+    .slice(-10);
+  if (pPhone && riderPhone && pPhone === riderPhone) return true;
+
+  const riderName = String(order.rider?.name || order.delivery?.partnerName || '')
+    .trim()
+    .toLowerCase();
+  if (pName && riderName && pName === riderName && !assignedId) return true;
+
+  return false;
+}
+
+function summarizeOrdersCod(orderList = [], backendCodSummary = null) {
+  const summary = {
+    cashTotal: 0,
+    cashCount: 0,
+    upiTotal: 0,
+    upiCount: 0,
+    todayCashTotal: 0,
+    todayTotal: 0,
+    pendingTotal: 0,
+    pendingCount: 0,
+  };
+
+  (orderList || []).forEach((ord) => {
+    if (['Cancelled', 'Rejected', 'Refunded'].includes(ord?.status)) return;
+    const info = getOrderCodCollectionInfo(ord);
+    if (!info.isCod) return;
+
+    if (!info.isDelivered) {
+      summary.pendingTotal += info.amount;
+      summary.pendingCount += 1;
+      return;
+    }
+
+    if (info.mode === 'UPI_QR') {
+      summary.upiTotal += info.amount;
+      summary.upiCount += 1;
+    } else {
+      summary.cashTotal += info.amount;
+      summary.cashCount += 1;
+      if (isSameLocalDay(info.collectedAt)) {
+        summary.todayCashTotal += info.amount;
+      }
+    }
+
+    if (isSameLocalDay(info.collectedAt)) {
+      summary.todayTotal += info.amount;
+    }
+  });
+
+  if (backendCodSummary) {
+    summary.cashTotal = Math.max(
+      summary.cashTotal,
+      Number(backendCodSummary.codCashCollected || 0)
+    );
+    summary.cashCount = Math.max(
+      summary.cashCount,
+      Number(backendCodSummary.codCashCount || 0)
+    );
+    summary.upiTotal = Math.max(
+      summary.upiTotal,
+      Number(backendCodSummary.codUpiCollected || 0)
+    );
+    summary.upiCount = Math.max(
+      summary.upiCount,
+      Number(backendCodSummary.codUpiCount || 0)
+    );
+    summary.todayCashTotal = Math.max(
+      summary.todayCashTotal,
+      Number(backendCodSummary.todayCodCash || 0)
+    );
+    summary.todayTotal = Math.max(
+      summary.todayTotal,
+      Number(backendCodSummary.todayCodTotal || 0)
+    );
+  }
+
+  return {
+    ...summary,
+    totalCodCollected: summary.cashTotal + summary.upiTotal,
+    totalCodOrders: summary.cashCount + summary.upiCount,
+  };
+}
 
 export default function DeliveryManagementTab({
   orders,
@@ -52,6 +262,7 @@ export default function DeliveryManagementTab({
     partner: null,
     activeOrders: [],
     historyOrders: [],
+    codSummary: null,
   });
   const [noticeForm, setNoticeForm] = useState({
     title: '',
@@ -71,6 +282,65 @@ export default function DeliveryManagementTab({
     return deliveryPartners || [];
   }, [deliveryPartners, partnerFilter]);
 
+  const codStatsByPartnerId = useMemo(() => {
+    const map = {};
+    (deliveryPartners || []).forEach((partner) => {
+      const pid = String(partner._id || partner.id || partner.phone || '');
+      const matchingOrders = (orders || []).filter((o) => doesOrderBelongToPartner(o, partner));
+      map[pid] = summarizeOrdersCod(matchingOrders, partner.codSummary || null);
+    });
+    return map;
+  }, [deliveryPartners, orders]);
+
+  const overallCodStats = useMemo(() => {
+    const fromOrders = summarizeOrdersCod(orders || []);
+    const partnerTotals = Object.values(codStatsByPartnerId).reduce(
+      (acc, st) => ({
+        cashTotal: acc.cashTotal + st.cashTotal,
+        cashCount: acc.cashCount + st.cashCount,
+        upiTotal: acc.upiTotal + st.upiTotal,
+        upiCount: acc.upiCount + st.upiCount,
+        todayCashTotal: acc.todayCashTotal + st.todayCashTotal,
+        todayTotal: acc.todayTotal + st.todayTotal,
+      }),
+      {
+        cashTotal: 0,
+        cashCount: 0,
+        upiTotal: 0,
+        upiCount: 0,
+        todayCashTotal: 0,
+        todayTotal: 0,
+      }
+    );
+
+    const cashTotal = Math.max(fromOrders.cashTotal, partnerTotals.cashTotal);
+    const upiTotal = Math.max(fromOrders.upiTotal, partnerTotals.upiTotal);
+
+    return {
+      cashTotal,
+      cashCount: Math.max(fromOrders.cashCount, partnerTotals.cashCount),
+      upiTotal,
+      upiCount: Math.max(fromOrders.upiCount, partnerTotals.upiCount),
+      todayCashTotal: Math.max(fromOrders.todayCashTotal, partnerTotals.todayCashTotal),
+      todayTotal: Math.max(fromOrders.todayTotal, partnerTotals.todayTotal),
+      totalCodCollected: cashTotal + upiTotal,
+      pendingTotal: fromOrders.pendingTotal,
+      pendingCount: fromOrders.pendingCount,
+    };
+  }, [orders, codStatsByPartnerId]);
+
+  const modalCodStats = useMemo(() => {
+    if (!historyModal.open) return null;
+    const combined = [
+      ...(historyModal.activeOrders || []),
+      ...(historyModal.historyOrders || []),
+    ];
+    const unique = Array.from(
+      new Map(combined.map((o) => [String(o._id || o.orderNumber), o])).values()
+    );
+    return summarizeOrdersCod(unique, historyModal.codSummary);
+  }, [historyModal]);
+
   const handleOpenHistory = async (partner) => {
     const pid = partner._id || partner.id;
     setHistoryModal({
@@ -79,6 +349,7 @@ export default function DeliveryManagementTab({
       partner,
       activeOrders: [],
       historyOrders: [],
+      codSummary: partner?.codSummary || null,
     });
 
     try {
@@ -89,6 +360,7 @@ export default function DeliveryManagementTab({
         partner: res?.partner || partner,
         activeOrders: res?.activeOrders || [],
         historyOrders: res?.historyOrders || [],
+        codSummary: res?.codSummary || res?.partner?.codSummary || null,
       });
     } catch (err) {
       const matchingOrders = (orders || []).filter((o) => {
@@ -107,6 +379,7 @@ export default function DeliveryManagementTab({
         partner,
         activeOrders: matchingOrders.filter((o) => o.deliveryStage !== 'Delivered'),
         historyOrders: matchingOrders,
+        codSummary: partner?.codSummary || null,
       });
       showToast?.('warning', err?.message || 'Loaded cached order history.');
     }
@@ -159,6 +432,92 @@ export default function DeliveryManagementTab({
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2.5 }}>
+      {/* Admin Overall COD Collection Summary */}
+      <Box
+        sx={{
+          display: 'grid',
+          gridTemplateColumns: {
+            xs: '1fr',
+            sm: 'repeat(2, 1fr)',
+            lg: 'repeat(4, 1fr)',
+          },
+          gap: 1.5,
+        }}
+      >
+        <Paper
+          className="ck-card"
+          sx={{ p: 2, borderLeft: '4px solid #D97706', bgcolor: '#FFFBEB' }}
+        >
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
+            <Payments fontSize="small" color="warning" />
+            <Typography variant="caption" fontWeight={800} color="warning.dark">
+              COD CASH LIYA (RIDERS KE PAAS)
+            </Typography>
+          </Stack>
+          <Typography variant="h5" fontWeight={900} color="text.primary">
+            {formatInr(overallCodStats.cashTotal)}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            Today Cash: <strong>{formatInr(overallCodStats.todayCashTotal)}</strong> •{' '}
+            {overallCodStats.cashCount} orders
+          </Typography>
+        </Paper>
+
+        <Paper
+          className="ck-card"
+          sx={{ p: 2, borderLeft: '4px solid #2563EB', bgcolor: '#EFF6FF' }}
+        >
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
+            <QrCode2 fontSize="small" color="primary" />
+            <Typography variant="caption" fontWeight={800} color="primary.dark">
+              COD VIA UPI QR
+            </Typography>
+          </Stack>
+          <Typography variant="h5" fontWeight={900} color="text.primary">
+            {formatInr(overallCodStats.upiTotal)}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {overallCodStats.upiCount} COD orders paid on QR
+          </Typography>
+        </Paper>
+
+        <Paper
+          className="ck-card"
+          sx={{ p: 2, borderLeft: '4px solid #16A34A', bgcolor: '#F0FDF4' }}
+        >
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
+            <AccountBalanceWallet fontSize="small" color="success" />
+            <Typography variant="caption" fontWeight={800} color="success.dark">
+              TOTAL COD COLLECTED
+            </Typography>
+          </Stack>
+          <Typography variant="h5" fontWeight={900} color="text.primary">
+            {formatInr(overallCodStats.totalCodCollected)}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            Today Total COD: <strong>{formatInr(overallCodStats.todayTotal)}</strong>
+          </Typography>
+        </Paper>
+
+        <Paper
+          className="ck-card"
+          sx={{ p: 2, borderLeft: '4px solid #DC2626', bgcolor: '#FEF2F2' }}
+        >
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
+            <LocalShipping fontSize="small" color="error" />
+            <Typography variant="caption" fontWeight={800} color="error.dark">
+              ACTIVE COD PENDING (ON ROAD)
+            </Typography>
+          </Stack>
+          <Typography variant="h5" fontWeight={900} color="text.primary">
+            {formatInr(overallCodStats.pendingTotal)}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            {overallCodStats.pendingCount} active COD orders to collect
+          </Typography>
+        </Paper>
+      </Box>
+
       {/* Registered Delivery Partners Directory */}
       <Paper className="ck-card" sx={{ p: 2 }}>
         <Stack
@@ -173,7 +532,7 @@ export default function DeliveryManagementTab({
               {onlineDeliveryPartners.length}
             </Typography>
             <Typography variant="caption" color="text.secondary">
-              DeliveryPartnerSystem mein registered sabhi riders, unka live Online/Offline status, aur poori history yahan dikhti hai.
+              Sabhi registered riders, live Online/Offline status, aur har partner ka COD Cash / UPI QR collection yahan dikhta hai.
             </Typography>
           </Box>
 
@@ -233,6 +592,7 @@ export default function DeliveryManagementTab({
                   <TableCell>Vehicle &amp; UPI</TableCell>
                   <TableCell>Live Online Status</TableCell>
                   <TableCell>Delivered / Earnings</TableCell>
+                  <TableCell>COD Collection</TableCell>
                   <TableCell>Last Active</TableCell>
                   <TableCell align="right">History</TableCell>
                 </TableRow>
@@ -240,8 +600,18 @@ export default function DeliveryManagementTab({
               <TableBody>
                 {filteredPartners.map((partner) => {
                   const st = getPartnerOnlineState(partner);
+                  const pid = String(partner._id || partner.id || partner.phone || '');
+                  const codStat = codStatsByPartnerId[pid] || {
+                    cashTotal: 0,
+                    cashCount: 0,
+                    upiTotal: 0,
+                    upiCount: 0,
+                    todayCashTotal: 0,
+                    pendingTotal: 0,
+                  };
+
                   return (
-                    <TableRow key={partner._id || partner.id || partner.phone} hover>
+                    <TableRow key={pid} hover>
                       <TableCell>
                         <Typography variant="body2" fontWeight={800}>
                           {partner.name}
@@ -298,6 +668,31 @@ export default function DeliveryManagementTab({
                         </Typography>
                       </TableCell>
                       <TableCell>
+                        <Stack spacing={0.35}>
+                          <Chip
+                            size="small"
+                            label={`Cash: ${formatInr(codStat.cashTotal)} (${codStat.cashCount})`}
+                            color={codStat.cashTotal > 0 ? 'warning' : 'default'}
+                            sx={{ fontWeight: 700, width: 'fit-content' }}
+                          />
+                          {codStat.upiTotal > 0 && (
+                            <Typography variant="caption" color="primary.main" fontWeight={700}>
+                              UPI QR: {formatInr(codStat.upiTotal)} ({codStat.upiCount})
+                            </Typography>
+                          )}
+                          {codStat.todayCashTotal > 0 && (
+                            <Typography variant="caption" color="text.secondary">
+                              Today Cash: {formatInr(codStat.todayCashTotal)}
+                            </Typography>
+                          )}
+                          {codStat.pendingTotal > 0 && (
+                            <Typography variant="caption" color="error.main" fontWeight={700}>
+                              Pending: {formatInr(codStat.pendingTotal)}
+                            </Typography>
+                          )}
+                        </Stack>
+                      </TableCell>
+                      <TableCell>
                         <Typography variant="caption" color="text.secondary">
                           {partner.lastActiveAt
                             ? new Date(partner.lastActiveAt).toLocaleString()
@@ -334,7 +729,7 @@ export default function DeliveryManagementTab({
       <TableContainer component={Paper} className="ck-card">
         <Box sx={{ p: 2, pb: 1 }}>
           <Typography variant="subtitle1" fontWeight={800}>
-            Order Delivery Assignments
+            Order Delivery Assignments &amp; COD Collection
           </Typography>
         </Box>
         <Table size="small">
@@ -343,6 +738,7 @@ export default function DeliveryManagementTab({
               <TableCell>Order</TableCell>
               <TableCell>Assigned Rider</TableCell>
               <TableCell>Delivery Stage</TableCell>
+              <TableCell>Order Amt &amp; COD</TableCell>
               <TableCell>Payout / Charge</TableCell>
               <TableCell>Order Status</TableCell>
               <TableCell align="right">Assign</TableCell>
@@ -356,6 +752,7 @@ export default function DeliveryManagementTab({
                 const riderName = getOrderAssignedRiderName(o);
                 const riderPhone = getOrderAssignedRiderPhone(o);
                 const rejectLog = getLastRejectionLog(o);
+                const codInfo = getOrderCodCollectionInfo(o);
 
                 return (
                   <TableRow key={o._id} hover>
@@ -380,6 +777,32 @@ export default function DeliveryManagementTab({
                             ? 'primary'
                             : 'default'
                         }
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Typography variant="body2" fontWeight={700}>
+                        {formatInr(o.totalAmount)}
+                      </Typography>
+                      <Chip
+                        size="small"
+                        label={
+                          codInfo.isCod
+                            ? codInfo.isDelivered
+                              ? codInfo.label
+                              : `COD Collect (${formatInr(codInfo.amount)})`
+                            : codInfo.label
+                        }
+                        color={
+                          codInfo.mode === 'CASH'
+                            ? 'warning'
+                            : codInfo.mode === 'UPI_QR'
+                            ? 'info'
+                            : codInfo.mode === 'PENDING'
+                            ? 'error'
+                            : 'success'
+                        }
+                        variant={codInfo.isCod ? 'filled' : 'outlined'}
+                        sx={{ mt: 0.3, height: 20, fontSize: '0.68rem', fontWeight: 700 }}
                       />
                     </TableCell>
                     <TableCell>₹{o.riderPayout ?? o.deliveryFee ?? 0}</TableCell>
@@ -546,7 +969,7 @@ export default function DeliveryManagementTab({
                   <Box>
                     <Typography variant="body2">
                       <strong>Status:</strong>{' '}
-                      {historyModal.partner.isOnline ? 'ONLINE' : 'OFFLINE'}
+                      {getPartnerOnlineState(historyModal.partner).isOnline ? 'ONLINE' : 'OFFLINE'}
                     </Typography>
                     <Typography variant="body2">
                       <strong>Active Orders:</strong> {historyModal.activeOrders.length}
@@ -562,6 +985,47 @@ export default function DeliveryManagementTab({
                   </Box>
                 </Stack>
               </Paper>
+
+              {modalCodStats && (
+                <Paper
+                  variant="outlined"
+                  sx={{ p: 1.5, borderRadius: 2, bgcolor: '#FFFBEB', borderColor: '#FCD34D' }}
+                >
+                  <Typography variant="subtitle2" fontWeight={800} sx={{ mb: 1 }}>
+                    COD Payment Summary ({historyModal.partner.name})
+                  </Typography>
+                  <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                    <Chip
+                      color="warning"
+                      label={`COD Cash Liya: ${formatInr(modalCodStats.cashTotal)} (${modalCodStats.cashCount})`}
+                      sx={{ fontWeight: 700 }}
+                    />
+                    <Chip
+                      color="primary"
+                      variant="outlined"
+                      label={`COD via UPI QR: ${formatInr(modalCodStats.upiTotal)} (${modalCodStats.upiCount})`}
+                      sx={{ fontWeight: 700 }}
+                    />
+                    <Chip
+                      color="success"
+                      label={`Total COD: ${formatInr(modalCodStats.totalCodCollected)}`}
+                      sx={{ fontWeight: 700 }}
+                    />
+                    <Chip
+                      variant="outlined"
+                      label={`Today Cash: ${formatInr(modalCodStats.todayCashTotal)}`}
+                      sx={{ fontWeight: 700 }}
+                    />
+                    {modalCodStats.pendingTotal > 0 && (
+                      <Chip
+                        color="error"
+                        label={`Active Pending COD: ${formatInr(modalCodStats.pendingTotal)}`}
+                        sx={{ fontWeight: 700 }}
+                      />
+                    )}
+                  </Stack>
+                </Paper>
+              )}
 
               <Divider />
 
@@ -586,6 +1050,7 @@ export default function DeliveryManagementTab({
                         <TableCell>Date</TableCell>
                         <TableCell>Customer</TableCell>
                         <TableCell>Order Amt</TableCell>
+                        <TableCell>Payment / COD</TableCell>
                         <TableCell>Payout</TableCell>
                         <TableCell>Partner Stages / Logs</TableCell>
                       </TableRow>
@@ -596,6 +1061,8 @@ export default function DeliveryManagementTab({
                         const partnerLogs = (ord.deliveryLogs || []).filter(
                           (l) => String(l.partnerId) === pid
                         );
+                        const codInfo = getOrderCodCollectionInfo(ord);
+
                         return (
                           <TableRow key={ord._id}>
                             <TableCell sx={{ fontWeight: 700 }}>{ord.orderNumber}</TableCell>
@@ -610,7 +1077,26 @@ export default function DeliveryManagementTab({
                                 {ord.customerSnapshot?.phone || ''}
                               </Typography>
                             </TableCell>
-                            <TableCell>₹{ord.totalAmount || 0}</TableCell>
+                            <TableCell sx={{ fontWeight: 700 }}>
+                              {formatInr(ord.totalAmount || 0)}
+                            </TableCell>
+                            <TableCell>
+                              <Chip
+                                size="small"
+                                label={codInfo.label}
+                                color={
+                                  codInfo.mode === 'CASH'
+                                    ? 'warning'
+                                    : codInfo.mode === 'UPI_QR'
+                                    ? 'info'
+                                    : codInfo.mode === 'PENDING'
+                                    ? 'error'
+                                    : 'success'
+                                }
+                                variant={codInfo.isCod ? 'filled' : 'outlined'}
+                                sx={{ fontWeight: 700 }}
+                              />
+                            </TableCell>
                             <TableCell>₹{ord.riderPayout || 30}</TableCell>
                             <TableCell>
                               <Chip
@@ -632,7 +1118,8 @@ export default function DeliveryManagementTab({
                                   display="block"
                                   color={l.stage === 'Rejected' ? 'error.main' : 'text.secondary'}
                                 >
-                                  • {l.stage} ({l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : ''})
+                                  • {l.stage} (
+                                  {l.timestamp ? new Date(l.timestamp).toLocaleTimeString() : ''})
                                   {l.note ? ` — ${l.note}` : ''}
                                 </Typography>
                               ))}

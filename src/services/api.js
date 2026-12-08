@@ -76,7 +76,7 @@ export const setStoredUser = (user) => {
 
 export const http = axios.create({
   baseURL: API_BASE,
-  timeout: 20000,
+  timeout: 35000,
 });
 
 http.interceptors.request.use((config) => {
@@ -96,7 +96,10 @@ http.interceptors.response.use(
       error?.response?.data?.error ||
       error?.message ||
       'Unable to reach Cloud Kitchen API server.';
-    return Promise.reject(new Error(message));
+    const wrappedError = new Error(message);
+    wrappedError.status = error?.response?.status;
+    wrappedError.data = error?.response?.data;
+    return Promise.reject(wrappedError);
   }
 );
 
@@ -330,6 +333,43 @@ export const erpApi = {
   },
   updateBulkOrder(id, payload) {
     return http.patch(`/bulk-orders/${id}`, payload);
+  },
+
+  // Delivery Partner System
+  getDeliveryPartners({ onlineOnly = false } = {}) {
+    return http.get('/delivery-partners', {
+      params: onlineOnly ? { onlineOnly: 'true' } : {},
+    });
+  },
+  getDeliveryPartnerByPhone(phone) {
+    return http.get(`/delivery-partners/by-phone/${encodeURIComponent(normalizePhone(phone))}`);
+  },
+  registerDeliveryPartner(payload) {
+    return http.post('/delivery-partners/register', payload);
+  },
+  getDeliveryPartnerDashboard(partnerId) {
+    return http.get(`/delivery-partners/${partnerId}/dashboard`);
+  },
+  updateDeliveryPartnerStatus(partnerId, isOnline) {
+    return http.patch(`/delivery-partners/${partnerId}/status`, {
+      isOnline: Boolean(isOnline),
+      onlineStatus: isOnline ? 'Online' : 'Offline',
+    });
+  },
+  assignDeliveryPartnerOrder(payload) {
+    return http.post('/delivery-partners/assign-order', payload);
+  },
+  updateDeliveryOrderStage(partnerId, orderId, payload) {
+    return http.patch(`/delivery-partners/${partnerId}/orders/${orderId}/stage`, payload);
+  },
+  getDeliveryNotices() {
+    return http.get('/delivery-notices');
+  },
+  createDeliveryNotice(payload) {
+    return http.post('/delivery-notices', payload);
+  },
+  deleteDeliveryNotice(id) {
+    return http.delete(`/delivery-notices/${id}`);
   },
 
   // Menu & Categories
