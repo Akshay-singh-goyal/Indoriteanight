@@ -10,6 +10,7 @@ import {
   MenuItem,
   Stack,
   Avatar,
+  AvatarGroup,
   LinearProgress,
   Menu,
   ListItemIcon,
@@ -19,6 +20,7 @@ import {
   Alert,
   CircularProgress,
   Tooltip,
+  Slider,
 } from '@mui/material';
 import {
   ChevronLeft,
@@ -45,10 +47,13 @@ import {
   Check,
   Palette,
   Send,
+  Users,
+  RotateCcw,
 } from 'lucide-react';
 import { http } from '../services/api';
 
 const STORY_DURATION_MS = 30000;
+const STORY_CLIP_SECONDS = 30;
 const MAX_VIDEO_SECONDS = 30;
 const SEEN_STORIES_KEY = 'tapri_seen_story_ids_v1';
 const LIKED_STORIES_KEY = 'tapri_liked_story_ids_v1';
@@ -56,7 +61,15 @@ const OWNER_STORIES_KEY = 'tapri_owned_story_ids_v1';
 const USER_PHONE_KEY = 'tapri_user_phone_v1';
 const USER_NAME_KEY = 'tapri_user_name_v1';
 const VIEWER_ID_KEY = 'tapri_viewer_id_v1';
+const CUSTOMER_PROFILE_KEY = 'ck_customer_profile_v1';
+const ADMIN_TOKEN_KEY = 'ck_erp_token';
+const ADMIN_USER_KEY = 'ck_erp_user';
 const MAX_DURATION_MINUTES = 48 * 60; // 2880 minutes = 48 hours
+
+const WAVEFORM_HEIGHTS = [
+  26, 48, 72, 42, 88, 64, 38, 82, 95, 56, 44, 76, 90, 52, 34, 68,
+  86, 62, 40, 92, 74, 48, 80, 58, 36, 70, 88, 54, 44, 76, 52, 32,
+];
 
 const DURATION_OPTIONS = [
   { label: '1m', fullLabel: '1 Minute (Quick)', minutes: 1 },
@@ -148,9 +161,21 @@ const CHAI_UI = {
 
 const normalizePhone = (phone = '') => String(phone).replace(/\D/g, '').slice(-10);
 
+function getCustomerProfileFallback() {
+  try {
+    const raw = localStorage.getItem(CUSTOMER_PROFILE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function getSavedPhone() {
   try {
-    return localStorage.getItem(USER_PHONE_KEY) || '';
+    const direct = localStorage.getItem(USER_PHONE_KEY);
+    if (direct) return normalizePhone(direct);
+    const profile = getCustomerProfileFallback();
+    return normalizePhone(profile?.phone || '');
   } catch (_) {
     return '';
   }
@@ -166,7 +191,10 @@ function saveUserPhone(phone) {
 
 function getSavedUserName() {
   try {
-    return localStorage.getItem(USER_NAME_KEY) || '';
+    const direct = localStorage.getItem(USER_NAME_KEY);
+    if (direct) return direct;
+    const profile = getCustomerProfileFallback();
+    return String(profile?.name || '').trim();
   } catch (_) {
     return '';
   }
@@ -178,6 +206,20 @@ function saveUserName(name) {
   try {
     localStorage.setItem(USER_NAME_KEY, clean);
   } catch (_) {}
+}
+
+function detectIsAdmin() {
+  try {
+    const token = localStorage.getItem(ADMIN_TOKEN_KEY);
+    if (!token) return false;
+    const rawUser = localStorage.getItem(ADMIN_USER_KEY);
+    if (!rawUser) return true;
+    const parsed = JSON.parse(rawUser);
+    const role = String(parsed?.role || '').toLowerCase();
+    return ['admin', 'owner', 'superadmin', 'super_admin', 'manager', 'staff'].includes(role) || Boolean(parsed?.email);
+  } catch (_) {
+    return false;
+  }
 }
 
 function getViewerKey() {
@@ -238,11 +280,26 @@ function formatTimeAgo(dateStr) {
   return `${Math.floor(diffHr / 24)}d`;
 }
 
+function formatAudioTime(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
 function getGradientForHex(hex) {
   const found = TAPRI_CARD_COLORS.find(
     (c) => c.hex.toLowerCase() === String(hex || '').toLowerCase()
   );
   return found ? found.gradient : hex || TAPRI_CARD_COLORS[0].gradient;
+}
+
+function getUserGroupKey(story) {
+  if (story?.authorKey) return String(story.authorKey);
+  const phone = normalizePhone(story?.userPhone || '');
+  if (phone.length >= 10) return `phone_${phone}`;
+  const cleanName = String(story?.userName || 'tapri_guest').trim().toLowerCase();
+  return `name_${cleanName || 'tapri_guest'}`;
 }
 
 function validateVideoUnder30Sec(file) {
@@ -273,7 +330,7 @@ const getInitialStoryForm = () => ({
   bgColor: '#29150A',
   durationMinutes: 1440,
   musicTrackId: '',
-  music: { title: '', artist: '', audioUrl: '' },
+  music: { title: '', artist: '', audioUrl: '', startTime: 0 },
 });
 
 function MusicEqualizer({ color = '#FFFDF9', size = 12 }) {
@@ -327,7 +384,7 @@ function MusicEqualizer({ color = '#FFFDF9', size = 12 }) {
   );
 }
 
-export default function BannerAndStoriesSection({ onNavigateLink }) {
+export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = false }) {
   const [banners, setBanners] = useState([]);
   const [activeSlide, setActiveSlide] = useState(0);
 
@@ -342,12 +399,14 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
   const [storyForm, setStoryForm] = useState(getInitialStoryForm);
   const [studioSheet, setStudioSheet] = useState(null); // null | 'music' | 'dish' | 'duration'
   const [previewPlayingId, setPreviewPlayingId] = useState('');
+  const [trackDurations, setTrackDurations] = useState({});
 
   // Viewer state
-  const [viewingStory, setViewingStory] = useState(null);
+  const [viewingStoryId, setViewingStoryId] = useState(null);
   const [storyProgress, setStoryProgress] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
   const [menuAnchorEl, setMenuAnchorEl] = useState(null);
+  const [likesSheetOpen, setLikesSheetOpen] = useState(false);
   const [heartBurst, setHeartBurst] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
@@ -366,32 +425,93 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
   const seenSet = useMemo(() => new Set(seenIds), [seenIds]);
   const likedSet = useMemo(() => new Set(likedIds), [likedIds]);
   const ownedSet = useMemo(() => new Set(ownedIds), [ownedIds]);
+  const isAdminViewer = useMemo(() => Boolean(isAdmin || detectIsAdmin()), [isAdmin]);
 
   const canManageStory = useCallback(
     (story) => {
       if (!story) return false;
+      if (story.isOwner === true) return true;
       const idStr = String(story._id);
       if (ownedSet.has(idStr)) return true;
       const myPhone = normalizePhone(getSavedPhone());
       const storyPhone = normalizePhone(story.userPhone || '');
-      return Boolean(myPhone && storyPhone && myPhone === storyPhone);
+      if (myPhone && storyPhone && myPhone === storyPhone) return true;
+      return false;
     },
     [ownedSet]
   );
 
-  // Unseen first, seen stories at the end (just like Instagram)
-  const orderedStories = useMemo(() => {
-    const unseen = stories.filter((s) => !seenSet.has(String(s._id)));
-    const seen = stories
-      .filter((s) => seenSet.has(String(s._id)))
-      .sort((a, b) => seenIds.indexOf(String(a._id)) - seenIds.indexOf(String(b._id)));
-    return [...unseen, ...seen];
-  }, [stories, seenSet, seenIds]);
+  // Group stories by user so multiple stories from the same user share ONE Instagram ring
+  const groupedUsers = useMemo(() => {
+    const map = new Map();
 
-  const activeStoryIndex = useMemo(() => {
-    if (!viewingStory) return -1;
-    return orderedStories.findIndex((s) => String(s._id) === String(viewingStory._id));
-  }, [orderedStories, viewingStory]);
+    stories.forEach((story) => {
+      const key = getUserGroupKey(story);
+      if (!map.has(key)) {
+        map.set(key, {
+          userKey: key,
+          userName: story.userName || 'Tapri Guest',
+          userPhone: story.userPhone || '',
+          stories: [],
+        });
+      }
+      const group = map.get(key);
+      if (story.userName && group.userName === 'Tapri Guest') {
+        group.userName = story.userName;
+      }
+      if (story.userPhone && !group.userPhone) {
+        group.userPhone = story.userPhone;
+      }
+      group.stories.push(story);
+    });
+
+    const groups = Array.from(map.values()).map((group) => {
+      const sortedStories = [...group.stories].sort(
+        (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+      );
+      const firstUnseenIndex = sortedStories.findIndex((s) => !seenSet.has(String(s._id)));
+      const hasUnseen = firstUnseenIndex !== -1;
+      const coverStory = hasUnseen
+        ? sortedStories[firstUnseenIndex]
+        : sortedStories[sortedStories.length - 1];
+      const latestAt = sortedStories[sortedStories.length - 1]?.createdAt || 0;
+
+      return {
+        ...group,
+        stories: sortedStories,
+        firstUnseenIndex: firstUnseenIndex >= 0 ? firstUnseenIndex : 0,
+        hasUnseen,
+        coverStory,
+        latestTime: new Date(latestAt).getTime() || 0,
+      };
+    });
+
+    // Unseen user rings first (latest first), then already seen user rings
+    return groups.sort((a, b) => {
+      if (a.hasUnseen !== b.hasUnseen) return a.hasUnseen ? -1 : 1;
+      return b.latestTime - a.latestTime;
+    });
+  }, [stories, seenSet]);
+
+  const viewingStory = useMemo(() => {
+    if (!viewingStoryId) return null;
+    return stories.find((s) => String(s._id) === String(viewingStoryId)) || null;
+  }, [stories, viewingStoryId]);
+
+  const { activeGroup, activeGroupIndex, activeStoryIndexInGroup } = useMemo(() => {
+    if (!viewingStory) {
+      return { activeGroup: null, activeGroupIndex: -1, activeStoryIndexInGroup: -1 };
+    }
+    const gIdx = groupedUsers.findIndex((g) =>
+      g.stories.some((s) => String(s._id) === String(viewingStory._id))
+    );
+    if (gIdx === -1) {
+      return { activeGroup: null, activeGroupIndex: -1, activeStoryIndexInGroup: -1 };
+    }
+    const group = groupedUsers[gIdx];
+    const sIdx = group.stories.findIndex((s) => String(s._id) === String(viewingStory._id));
+    return { activeGroup: group, activeGroupIndex: gIdx, activeStoryIndexInGroup: sIdx };
+  }, [groupedUsers, viewingStory]);
 
   const stopPreviewAudio = useCallback(() => {
     const pEl = previewAudioRef.current;
@@ -405,15 +525,17 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
   const closeStoryViewer = useCallback(() => {
     if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
     setMenuAnchorEl(null);
+    setLikesSheetOpen(false);
     setIsPaused(false);
     setHeartBurst(false);
     const el = audioRef.current;
     if (el) {
       el.pause();
       el.currentTime = 0;
+      el.removeAttribute('data-src');
     }
     elapsedRef.current = 0;
-    setViewingStory(null);
+    setViewingStoryId(null);
     setStoryProgress(0);
   }, []);
 
@@ -422,41 +544,71 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
       if (!story) return;
       stopPreviewAudio();
       setMenuAnchorEl(null);
+      setLikesSheetOpen(false);
       setIsPaused(false);
       setHeartBurst(false);
       elapsedRef.current = 0;
       setStoryProgress(0);
-      setViewingStory(story);
+      setViewingStoryId(story._id);
       const updatedSeen = saveSeenStoryId(story._id);
       if (updatedSeen) setSeenIds(updatedSeen);
     },
     [stopPreviewAudio]
   );
 
+  const handleOpenUserGroup = useCallback(
+    (group) => {
+      if (!group?.stories?.length) return;
+      const startStory = group.stories[group.firstUnseenIndex] || group.stories[0];
+      handleOpenStory(startStory);
+    },
+    [handleOpenStory]
+  );
+
   const handleNextStory = useCallback(() => {
-    if (activeStoryIndex >= 0 && activeStoryIndex + 1 < orderedStories.length) {
-      handleOpenStory(orderedStories[activeStoryIndex + 1]);
-    } else {
-      closeStoryViewer();
+    if (activeGroup && activeStoryIndexInGroup + 1 < activeGroup.stories.length) {
+      handleOpenStory(activeGroup.stories[activeStoryIndexInGroup + 1]);
+      return;
     }
-  }, [activeStoryIndex, orderedStories, handleOpenStory, closeStoryViewer]);
+    if (activeGroupIndex >= 0 && activeGroupIndex + 1 < groupedUsers.length) {
+      const nextGroup = groupedUsers[activeGroupIndex + 1];
+      const nextStory = nextGroup.stories[nextGroup.firstUnseenIndex] || nextGroup.stories[0];
+      handleOpenStory(nextStory);
+      return;
+    }
+    closeStoryViewer();
+  }, [
+    activeGroup,
+    activeStoryIndexInGroup,
+    activeGroupIndex,
+    groupedUsers,
+    handleOpenStory,
+    closeStoryViewer,
+  ]);
 
   const handlePrevStory = useCallback(() => {
-    if (activeStoryIndex > 0) {
-      handleOpenStory(orderedStories[activeStoryIndex - 1]);
-    } else {
-      elapsedRef.current = 0;
-      setStoryProgress(0);
-      if (viewerVideoRef.current) {
-        viewerVideoRef.current.currentTime = 0;
-      }
-      if (audioRef.current) {
-        audioRef.current.currentTime = 0;
-      }
+    if (activeGroup && activeStoryIndexInGroup > 0) {
+      handleOpenStory(activeGroup.stories[activeStoryIndexInGroup - 1]);
+      return;
     }
-  }, [activeStoryIndex, orderedStories]);
+    if (activeGroupIndex > 0) {
+      const prevGroup = groupedUsers[activeGroupIndex - 1];
+      handleOpenStory(prevGroup.stories[prevGroup.stories.length - 1]);
+      return;
+    }
+    elapsedRef.current = 0;
+    setStoryProgress(0);
+    if (viewerVideoRef.current) {
+      viewerVideoRef.current.currentTime = 0;
+    }
+    if (audioRef.current) {
+      audioRef.current.currentTime = Number(viewingStory?.music?.startTime || 0);
+    }
+  }, [activeGroup, activeStoryIndexInGroup, activeGroupIndex, groupedUsers, handleOpenStory, viewingStory]);
 
-  // Sync viewer audio & video playback
+  const viewerModalBusy = isPaused || Boolean(menuAnchorEl) || likesSheetOpen;
+
+  // Sync viewer audio with selected music.startTime & clip looping
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
@@ -464,35 +616,55 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     if (!viewingStory?.music?.audioUrl) {
       el.pause();
       el.currentTime = 0;
+      el.removeAttribute('data-src');
       return;
     }
 
-    if (el.getAttribute('data-src') !== viewingStory.music.audioUrl) {
+    const startSec = Math.max(0, Number(viewingStory.music.startTime || 0));
+    const storyAudioKey = `${viewingStory._id}:${viewingStory.music.audioUrl}:${startSec}`;
+
+    if (el.getAttribute('data-src') !== storyAudioKey) {
       el.src = viewingStory.music.audioUrl;
-      el.setAttribute('data-src', viewingStory.music.audioUrl);
+      el.setAttribute('data-src', storyAudioKey);
       el.load();
+
+      const seekToSelectedStart = () => {
+        try {
+          if (startSec > 0 && (!el.duration || startSec < el.duration)) {
+            el.currentTime = startSec;
+          } else {
+            el.currentTime = 0;
+          }
+        } catch (_) {}
+      };
+
+      if (el.readyState >= 1) {
+        seekToSelectedStart();
+      } else {
+        el.addEventListener('loadedmetadata', seekToSelectedStart, { once: true });
+      }
     }
 
     el.loop = true;
     el.muted = isMuted;
 
-    if (!isPaused && !menuAnchorEl) {
+    if (!viewerModalBusy) {
       el.play().catch(() => {});
     } else {
       el.pause();
     }
-  }, [viewingStory, isMuted, isPaused, menuAnchorEl]);
+  }, [viewingStory, isMuted, viewerModalBusy]);
 
   useEffect(() => {
     const vEl = viewerVideoRef.current;
     if (!vEl) return;
     vEl.muted = isMuted || Boolean(viewingStory?.music?.audioUrl);
-    if (!isPaused && !menuAnchorEl) {
+    if (!viewerModalBusy) {
       vEl.play().catch(() => {});
     } else {
       vEl.pause();
     }
-  }, [viewingStory, isMuted, isPaused, menuAnchorEl]);
+  }, [viewingStory, isMuted, viewerModalBusy]);
 
   // Cleanup viewer audio when modal closes
   useEffect(() => {
@@ -514,7 +686,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     let lastTick = Date.now();
     const interval = setInterval(() => {
       const now = Date.now();
-      if (!isPaused && !menuAnchorEl) {
+      if (!viewerModalBusy) {
         elapsedRef.current += now - lastTick;
       }
       lastTick = now;
@@ -529,13 +701,22 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     }, 80);
 
     return () => clearInterval(interval);
-  }, [viewingStory?._id, isPaused, menuAnchorEl, handleNextStory]);
+  }, [viewingStory?._id, viewerModalBusy, handleNextStory]);
 
   const loadData = useCallback(async () => {
+    const myPhone = normalizePhone(getSavedPhone());
+    const viewerKey = getViewerKey();
     try {
       const [bRes, sRes] = await Promise.all([
         http.get('/banners').catch(() => ({ success: false, banners: [] })),
-        http.get('/stories/feedback').catch(() => ({ success: false, stories: [] })),
+        http
+          .get('/stories/feedback', {
+            params: {
+              ...(myPhone ? { viewerPhone: myPhone } : {}),
+              ...(viewerKey ? { viewerKey } : {}),
+            },
+          })
+          .catch(() => ({ success: false, stories: [] })),
       ]);
       if (bRes?.success) setBanners(bRes.banners || []);
       if (sRes?.success) setStories(sRes.stories || []);
@@ -577,6 +758,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     if (!canManageStory(story)) return;
     stopPreviewAudio();
     setMenuAnchorEl(null);
+    setLikesSheetOpen(false);
     const matchedPreset = MUSIC_PRESETS.find(
       (m) =>
         (story.music?.audioUrl && m.audioUrl === story.music.audioUrl) ||
@@ -610,8 +792,9 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
             title: story.music.title || '',
             artist: story.music.artist || '',
             audioUrl: story.music.audioUrl || '',
+            startTime: Number(story.music.startTime || 0),
           }
-        : { title: '', artist: '', audioUrl: '' },
+        : { title: '', artist: '', audioUrl: '', startTime: 0 },
     });
     setStudioSheet(null);
     setFeedbackMsg('');
@@ -625,34 +808,91 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     mediaInputRef.current.click();
   };
 
-  const handleTogglePreviewMusic = (track, e) => {
-    e?.stopPropagation();
+  const startPreviewTrackAt = (track, startSec = 0) => {
     const pEl = previewAudioRef.current;
     if (!pEl || !track?.audioUrl) return;
 
+    const cleanStart = Math.max(0, Number(startSec) || 0);
+    if (pEl.getAttribute('data-track-id') !== track.id) {
+      pEl.src = track.audioUrl;
+      pEl.setAttribute('data-track-id', track.id);
+      pEl.load();
+    }
+
+    const seekAndPlay = () => {
+      if (pEl.duration && !Number.isNaN(pEl.duration)) {
+        setTrackDurations((prev) => ({
+          ...prev,
+          [track.id]: Math.floor(pEl.duration),
+        }));
+        pEl.currentTime = Math.min(cleanStart, Math.max(0, pEl.duration - 2));
+      } else {
+        pEl.currentTime = cleanStart;
+      }
+      pEl.play().catch(() => {});
+    };
+
+    if (pEl.readyState >= 1) {
+      seekAndPlay();
+    } else {
+      pEl.addEventListener('loadedmetadata', seekAndPlay, { once: true });
+    }
+    setPreviewPlayingId(track.id);
+  };
+
+  const handleTogglePreviewMusic = (track, e) => {
+    e?.stopPropagation();
+    if (!track?.audioUrl) return;
     if (previewPlayingId === track.id) {
       stopPreviewAudio();
       return;
     }
-
-    pEl.src = track.audioUrl;
-    pEl.loop = true;
-    pEl.play().catch(() => {});
-    setPreviewPlayingId(track.id);
+    const startSec =
+      storyForm.musicTrackId === track.id ? Number(storyForm.music?.startTime || 0) : 0;
+    startPreviewTrackAt(track, startSec);
   };
 
   const handleMusicPresetSelect = (track) => {
+    if (!track.id) {
+      setStoryForm((prev) => ({
+        ...prev,
+        musicTrackId: '',
+        music: { title: '', artist: '', audioUrl: '', startTime: 0 },
+      }));
+      stopPreviewAudio();
+      setStudioSheet(null);
+      return;
+    }
+
+    const isSameTrack = storyForm.musicTrackId === track.id;
+    const nextStart = isSameTrack ? Number(storyForm.music?.startTime || 0) : 0;
+
     setStoryForm((prev) => ({
       ...prev,
       musicTrackId: track.id,
-      music: track.id
-        ? { title: track.title, artist: track.artist, audioUrl: track.audioUrl }
-        : { title: '', artist: '', audioUrl: '' },
+      music: {
+        title: track.title,
+        artist: track.artist,
+        audioUrl: track.audioUrl,
+        startTime: nextStart,
+      },
     }));
-    if (!track.id) {
-      stopPreviewAudio();
+    startPreviewTrackAt(track, nextStart);
+  };
+
+  const handleMusicStartTimeChange = (newStart) => {
+    const cleanStart = Math.max(0, Math.floor(Number(newStart) || 0));
+    setStoryForm((prev) => ({
+      ...prev,
+      music: {
+        ...prev.music,
+        startTime: cleanStart,
+      },
+    }));
+    const track = MUSIC_PRESETS.find((m) => m.id === storyForm.musicTrackId);
+    if (track?.audioUrl) {
+      startPreviewTrackAt(track, cleanStart);
     }
-    setStudioSheet(null);
   };
 
   const handleCycleThemeColor = () => {
@@ -749,6 +989,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     const cleanPhone = normalizePhone(storyForm.userPhone || getSavedPhone());
     if (cleanPhone) saveUserPhone(cleanPhone);
 
+    const viewerKey = getViewerKey();
     const mins = Math.min(
       MAX_DURATION_MINUTES,
       Math.max(1, Number(storyForm.durationMinutes) || 1440)
@@ -759,16 +1000,23 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
       userName: cleanName,
       caption: storyForm.caption.trim() || `${cleanName}'s Chai Tapri vibe`,
       userPhone: cleanPhone,
+      viewerKey,
       durationMinutes: mins,
+      music: storyForm.music?.audioUrl
+        ? {
+            title: storyForm.music.title,
+            artist: storyForm.music.artist,
+            audioUrl: storyForm.music.audioUrl,
+            startTime: Math.max(0, Number(storyForm.music.startTime || 0)),
+          }
+        : { title: '', artist: '', audioUrl: '', startTime: 0 },
     };
 
     setSubmitting(true);
     setFeedbackMsg('');
     try {
       if (editingStoryId) {
-        const res = await http.patch(`/stories/feedback/${editingStoryId}`, payload, {
-          headers: cleanPhone ? { 'x-user-phone': cleanPhone } : {},
-        });
+        const res = await http.patch(`/stories/feedback/${editingStoryId}`, payload);
         if (res?.success) {
           stopPreviewAudio();
           setStoryModalOpen(false);
@@ -801,52 +1049,79 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     if (!storyId) return;
     setMenuAnchorEl(null);
     const cleanPhone = normalizePhone(getSavedPhone());
+    const viewerKey = getViewerKey();
 
     try {
       const res = await http.delete(`/stories/feedback/${storyId}`, {
-        data: cleanPhone ? { userPhone: cleanPhone } : {},
-        headers: cleanPhone ? { 'x-user-phone': cleanPhone } : {},
+        params: {
+          ...(cleanPhone ? { userPhone: cleanPhone } : {}),
+          ...(viewerKey ? { viewerKey } : {}),
+        },
+        data: {
+          ...(cleanPhone ? { userPhone: cleanPhone } : {}),
+          ...(viewerKey ? { viewerKey } : {}),
+        },
       });
       if (res?.success) {
         setStories((prev) => prev.filter((s) => String(s._id) !== String(storyId)));
-        if (viewingStory && String(viewingStory._id) === String(storyId)) {
+        if (viewingStoryId && String(viewingStoryId) === String(storyId)) {
           closeStoryViewer();
         }
       }
     } catch (_) {}
   };
 
-  // Instagram-style: 1 like per user per story
+  // Persistent Like + attaches liker's saved profile (name + phone) for Owner/Admin view
   const handleLikeStory = async (storyId) => {
     const idStr = String(storyId);
-    if (likedSet.has(idStr)) return;
+    const targetStory = stories.find((s) => String(s._id) === idStr);
+    if (
+      likedSet.has(idStr) ||
+      targetStory?.isLikedByMe ||
+      targetStory?.likedByMe
+    ) {
+      return;
+    }
 
     const nextLiked = addIdToList(LIKED_STORIES_KEY, idStr);
     setLikedIds(nextLiked);
 
+    const likerName = getSavedUserName() || (isAdminViewer ? 'Admin' : 'Tapri Guest');
+    const likerPhone = normalizePhone(getSavedPhone());
+    const viewerKey = getViewerKey();
+
+    const optimisticEntry = {
+      viewerKey,
+      userName: likerName,
+      userPhone: likerPhone,
+      likedAt: new Date().toISOString(),
+    };
+
     setStories((prev) =>
-      prev.map((s) =>
-        String(s._id) === idStr
-          ? { ...s, likesCount: Number(s.likesCount || 0) + 1 }
-          : s
-      )
-    );
-    setViewingStory((prev) =>
-      prev && String(prev._id) === idStr
-        ? { ...prev, likesCount: Number(prev.likesCount || 0) + 1 }
-        : prev
+      prev.map((s) => {
+        if (String(s._id) !== idStr) return s;
+        const existingLikedBy = Array.isArray(s.likedBy) ? s.likedBy : [];
+        return {
+          ...s,
+          isLikedByMe: true,
+          likedByMe: true,
+          likesCount: Number(s.likesCount || 0) + 1,
+          likedBy: [optimisticEntry, ...existingLikedBy],
+        };
+      })
     );
 
     try {
       const res = await http.post(`/stories/feedback/${idStr}/like`, {
-        viewerKey: getViewerKey(),
+        viewerKey,
+        userName: likerName,
+        userPhone: likerPhone,
+        action: 'like',
+        toggle: false,
       });
       if (res?.success && res.story) {
         setStories((prev) =>
           prev.map((s) => (String(s._id) === idStr ? res.story : s))
-        );
-        setViewingStory((prev) =>
-          prev && String(prev._id) === idStr ? res.story : prev
         );
       }
     } catch (_) {}
@@ -879,17 +1154,69 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     ? (isMobile && currentBanner.mobileImageUrl) || currentBanner.imageUrl
     : '';
 
-  const unseenCount = stories.filter((s) => !seenSet.has(String(s._id))).length;
+  const unseenUsersCount = groupedUsers.filter((g) => g.hasUnseen).length;
   const viewerIsOwner = viewingStory ? canManageStory(viewingStory) : false;
-  const viewerHasLiked = viewingStory ? likedSet.has(String(viewingStory._id)) : false;
+  const canSeeLikeProfiles = Boolean(
+    viewingStory && (viewingStory.canViewLikes || viewerIsOwner || isAdminViewer)
+  );
+  const viewerHasLiked = viewingStory
+    ? Boolean(
+        viewingStory.isLikedByMe ||
+          viewingStory.likedByMe ||
+          likedSet.has(String(viewingStory._id))
+      )
+    : false;
+  const likedProfiles = Array.isArray(viewingStory?.likedBy) ? viewingStory.likedBy : [];
+  const totalLikesDisplay = Math.max(
+    Number(viewingStory?.likesCount || 0),
+    canSeeLikeProfiles ? likedProfiles.length : 0
+  );
+
   const activeDurationObj =
     DURATION_OPTIONS.find((d) => d.minutes === Number(storyForm.durationMinutes)) ||
     DURATION_OPTIONS[5];
 
+  const selectedTrackDuration = trackDurations[storyForm.musicTrackId] || 180;
+  const maxClipStart = Math.max(0, selectedTrackDuration - STORY_CLIP_SECONDS);
+  const currentClipStart = Math.min(Number(storyForm.music?.startTime || 0), maxClipStart);
+
   return (
     <Box sx={{ mb: 2.5 }}>
-      <audio ref={audioRef} preload="none" />
-      <audio ref={previewAudioRef} preload="none" />
+      {/* Viewer Audio (loops selected 30s music clip) */}
+      <audio
+        ref={audioRef}
+        preload="none"
+        onTimeUpdate={(e) => {
+          const el = e.currentTarget;
+          const startSec = Math.max(0, Number(viewingStory?.music?.startTime || 0));
+          if (el.currentTime >= startSec + STORY_CLIP_SECONDS) {
+            el.currentTime = startSec;
+          }
+        }}
+      />
+
+      {/* Studio Preview Audio (loops selected 30s music part live) */}
+      <audio
+        ref={previewAudioRef}
+        preload="none"
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
+          const tid = el.getAttribute('data-track-id');
+          if (tid && el.duration && !Number.isNaN(el.duration)) {
+            setTrackDurations((prev) => ({
+              ...prev,
+              [tid]: Math.floor(el.duration),
+            }));
+          }
+        }}
+        onTimeUpdate={(e) => {
+          const el = e.currentTarget;
+          const startSec = Math.max(0, Number(storyForm.music?.startTime || 0));
+          if (el.currentTime >= startSec + STORY_CLIP_SECONDS) {
+            el.currentTime = startSec;
+          }
+        }}
+      />
 
       {/* Hidden native picker triggered from Instagram + icons */}
       <input
@@ -938,10 +1265,10 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 <Typography variant="subtitle2" fontWeight={800} sx={{ color: CHAI_UI.ink }}>
                   Tapri Stories
                 </Typography>
-                {unseenCount > 0 && (
+                {unseenUsersCount > 0 && (
                   <Chip
                     size="small"
-                    label={`${unseenCount} New`}
+                    label={`${unseenUsersCount} New`}
                     sx={{
                       height: 19,
                       fontSize: '0.65rem',
@@ -953,7 +1280,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 )}
               </Stack>
               <Typography variant="caption" sx={{ color: CHAI_UI.inkMuted }}>
-                Photo, 30s video &amp; music vibes
+                Photo, 30s video &amp; music clips
               </Typography>
             </Box>
           </Stack>
@@ -1061,13 +1388,14 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
             </Typography>
           </Box>
 
-          {/* Published Story Rings */}
-          {orderedStories.map((story) => {
-            const isSeen = seenSet.has(String(story._id));
+          {/* Grouped User Story Rings (1 Circle Per User) */}
+          {groupedUsers.map((group) => {
+            const cover = group.coverStory;
+            const storyCount = group.stories.length;
             return (
               <Box
-                key={story._id}
-                onClick={() => handleOpenStory(story)}
+                key={group.userKey}
+                onClick={() => handleOpenUserGroup(group)}
                 sx={{
                   display: 'flex',
                   flexDirection: 'column',
@@ -1079,76 +1407,102 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                   '&:hover': { transform: 'translateY(-2px)' },
                 }}
               >
-                <Box
-                  sx={{
-                    p: '2.5px',
-                    borderRadius: '50%',
-                    background: isSeen ? '#D4D4D8' : CHAI_UI.igStoryRing,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
+                <Box sx={{ position: 'relative' }}>
                   <Box
                     sx={{
                       p: '2.5px',
                       borderRadius: '50%',
-                      bgcolor: CHAI_UI.surface,
+                      background: group.hasUnseen ? CHAI_UI.igStoryRing : '#D4D4D8',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
                     }}
                   >
-                    {story.mediaType === 'video' && story.mediaUrl ? (
-                      <Box
-                        sx={{
-                          width: 58,
-                          height: 58,
-                          borderRadius: '50%',
-                          overflow: 'hidden',
-                          position: 'relative',
-                          bgcolor: '#18181B',
-                        }}
-                      >
-                        <Box
-                          component="video"
-                          src={story.mediaUrl}
-                          muted
-                          playsInline
-                          preload="metadata"
-                          sx={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                        />
+                    <Box
+                      sx={{
+                        p: '2.5px',
+                        borderRadius: '50%',
+                        bgcolor: CHAI_UI.surface,
+                      }}
+                    >
+                      {cover?.mediaType === 'video' && cover?.mediaUrl ? (
                         <Box
                           sx={{
-                            position: 'absolute',
-                            bottom: 2,
-                            right: 2,
-                            width: 16,
-                            height: 16,
+                            width: 58,
+                            height: 58,
                             borderRadius: '50%',
-                            bgcolor: 'rgba(0,0,0,0.65)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
+                            overflow: 'hidden',
+                            position: 'relative',
+                            bgcolor: '#18181B',
                           }}
                         >
-                          <Play size={8} fill="#FFF" color="#FFF" />
+                          <Box
+                            component="video"
+                            src={cover.mediaUrl}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            sx={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                          />
+                          <Box
+                            sx={{
+                              position: 'absolute',
+                              bottom: 2,
+                              right: 2,
+                              width: 16,
+                              height: 16,
+                              borderRadius: '50%',
+                              bgcolor: 'rgba(0,0,0,0.65)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <Play size={8} fill="#FFF" color="#FFF" />
+                          </Box>
                         </Box>
-                      </Box>
-                    ) : (
-                      <Avatar
-                        src={story.mediaType === 'image' ? story.mediaUrl : undefined}
-                        alt={story.userName}
-                        sx={{
-                          width: 58,
-                          height: 58,
-                          background: getGradientForHex(story.bgColor),
-                          color: '#FFFDF9',
-                          fontWeight: 800,
-                          fontSize: '1.1rem',
-                        }}
-                      >
-                        {(story.userName || story.dishName || 'C')[0].toUpperCase()}
-                      </Avatar>
-                    )}
+                      ) : (
+                        <Avatar
+                          src={cover?.mediaType === 'image' ? cover.mediaUrl : undefined}
+                          alt={group.userName}
+                          sx={{
+                            width: 58,
+                            height: 58,
+                            background: getGradientForHex(cover?.bgColor),
+                            color: '#FFFDF9',
+                            fontWeight: 800,
+                            fontSize: '1.1rem',
+                          }}
+                        >
+                          {(group.userName || cover?.dishName || 'C')[0].toUpperCase()}
+                        </Avatar>
+                      )}
+                    </Box>
                   </Box>
+
+                  {storyCount > 1 && (
+                    <Box
+                      sx={{
+                        position: 'absolute',
+                        top: -2,
+                        right: -2,
+                        minWidth: 19,
+                        height: 19,
+                        px: 0.5,
+                        borderRadius: 99,
+                        bgcolor: group.hasUnseen ? '#E11D48' : '#71717A',
+                        color: '#FFFFFF',
+                        fontSize: '0.62rem',
+                        fontWeight: 800,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        border: `2px solid ${CHAI_UI.surface}`,
+                      }}
+                    >
+                      {storyCount}
+                    </Box>
+                  )}
                 </Box>
 
                 <Typography
@@ -1159,14 +1513,14 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                     width: '100%',
                     textAlign: 'center',
                     fontSize: '0.72rem',
-                    fontWeight: isSeen ? 500 : 700,
-                    color: isSeen ? '#71717A' : CHAI_UI.ink,
+                    fontWeight: group.hasUnseen ? 700 : 500,
+                    color: group.hasUnseen ? CHAI_UI.ink : '#71717A',
                   }}
                 >
-                  {story.userName || 'Tapri Guest'}
+                  {group.userName || 'Tapri Guest'}
                 </Typography>
 
-                {story.music?.title ? (
+                {cover?.music?.title ? (
                   <Stack
                     direction="row"
                     spacing={0.35}
@@ -1184,11 +1538,11 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                         fontWeight: 600,
                       }}
                     >
-                      {story.music.title}
+                      {cover.music.title}
                     </Typography>
                   </Stack>
                 ) : (
-                  story.dishName && (
+                  cover?.dishName && (
                     <Typography
                       variant="caption"
                       noWrap
@@ -1200,7 +1554,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                         fontWeight: 600,
                       }}
                     >
-                      {story.dishName}
+                      {cover.dishName}
                     </Typography>
                   )
                 )}
@@ -1516,12 +1870,16 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               }}
             />
 
-            {/* TOP PROGRESS + HEADER (NAME & MUSIC TOGETHER LIKE INSTAGRAM!) */}
+            {/* TOP PROGRESS (ONLY FOR CURRENT USER'S STORIES) + HEADER (NAME & MUSIC TOGETHER) */}
             <Box sx={{ position: 'relative', zIndex: 6, pt: 1.25, px: 1.5 }}>
               <Stack direction="row" spacing={0.5} sx={{ mb: 1.25 }}>
-                {orderedStories.map((st, i) => {
+                {(activeGroup?.stories || [viewingStory]).map((st, i) => {
                   const barVal =
-                    i < activeStoryIndex ? 100 : i === activeStoryIndex ? storyProgress : 0;
+                    i < activeStoryIndexInGroup
+                      ? 100
+                      : i === activeStoryIndexInGroup
+                        ? storyProgress
+                        : 0;
                   return (
                     <LinearProgress
                       key={st._id || i}
@@ -1597,13 +1955,14 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                         direction="row"
                         spacing={0.6}
                         alignItems="center"
+                        onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
                           setIsMuted((m) => !m);
                         }}
                         sx={{ mt: 0.2, cursor: 'pointer', minWidth: 0 }}
                       >
-                        {!isMuted && !isPaused ? (
+                        {!isMuted && !viewerModalBusy ? (
                           <MusicEqualizer color="#FFFFFF" size={10} />
                         ) : (
                           <Music size={11} color="#FFFFFF" style={{ flexShrink: 0 }} />
@@ -1659,7 +2018,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                     </IconButton>
                   )}
 
-                  {viewerIsOwner && (
+                  {(viewerIsOwner || isAdminViewer) && (
                     <IconButton
                       size="small"
                       onPointerDown={(e) => e.stopPropagation()}
@@ -1688,17 +2047,30 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               </Stack>
             </Box>
 
-            {viewerIsOwner && (
+            {(viewerIsOwner || isAdminViewer) && (
               <Menu
                 anchorEl={menuAnchorEl}
                 open={Boolean(menuAnchorEl)}
                 onClose={() => setMenuAnchorEl(null)}
               >
-                <MenuItem onClick={() => openEditModal(viewingStory)}>
+                {viewerIsOwner && (
+                  <MenuItem onClick={() => openEditModal(viewingStory)}>
+                    <ListItemIcon>
+                      <Pencil size={15} />
+                    </ListItemIcon>
+                    <ListItemText primary="Edit Story" />
+                  </MenuItem>
+                )}
+                <MenuItem
+                  onClick={() => {
+                    setMenuAnchorEl(null);
+                    setLikesSheetOpen(true);
+                  }}
+                >
                   <ListItemIcon>
-                    <Pencil size={15} />
+                    <Users size={15} />
                   </ListItemIcon>
-                  <ListItemText primary="Edit Story" />
+                  <ListItemText primary={`Liked By (${totalLikesDisplay})`} />
                 </MenuItem>
                 <MenuItem onClick={() => handleDeleteStory(viewingStory)} sx={{ color: 'error.main' }}>
                   <ListItemIcon sx={{ color: 'error.main' }}>
@@ -1709,7 +2081,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               </Menu>
             )}
 
-            {/* CENTER TEXT-ONLY STORY CONTENT (when mediaType === 'text') */}
+            {/* CENTER TEXT-ONLY STORY CONTENT */}
             {(viewingStory.mediaType === 'text' || !viewingStory.mediaUrl) && (
               <Box
                 sx={{
@@ -1752,7 +2124,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               </Box>
             )}
 
-            {/* BOTTOM OVERLAY: DISH TAG + CAPTION + LIKE */}
+            {/* BOTTOM OVERLAY: DISH TAG + CAPTION + LIKE COUNT & PRIVATE OWNER/ADMIN LIKERS */}
             <Box sx={{ position: 'relative', zIndex: 6, px: 2, pb: 2, pt: 1 }}>
               {(viewingStory.dishName || viewingStory.rating) && (
                 <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1 }}>
@@ -1805,11 +2177,67 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 </Typography>
               )}
 
-              <Stack direction="row" justifyContent="space-between" alignItems="center">
-                <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.72)', fontWeight: 600 }}>
-                  Story {activeStoryIndex + 1} of {orderedStories.length} • Double-tap to ❤️
-                </Typography>
+              <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+                {/* Left: Owner & Admin see Liked-By Profile Avatars; Others only see counter */}
+                {canSeeLikeProfiles ? (
+                  <Button
+                    size="small"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLikesSheetOpen(true);
+                    }}
+                    sx={{
+                      px: 1.25,
+                      py: 0.5,
+                      borderRadius: 99,
+                      bgcolor: 'rgba(255,255,255,0.16)',
+                      backdropFilter: 'blur(8px)',
+                      color: '#FFFFFF',
+                      textTransform: 'none',
+                      '&:hover': { bgcolor: 'rgba(255,255,255,0.26)' },
+                    }}
+                  >
+                    <Stack direction="row" spacing={0.75} alignItems="center">
+                      {likedProfiles.length > 0 ? (
+                        <AvatarGroup
+                          max={3}
+                          sx={{
+                            '& .MuiAvatar-root': {
+                              width: 20,
+                              height: 20,
+                              fontSize: '0.62rem',
+                              border: '1.5px solid #18181B',
+                              bgcolor: '#9A3412',
+                            },
+                          }}
+                        >
+                          {likedProfiles.map((lp, idx) => (
+                            <Avatar key={lp.viewerKey || idx}>
+                              {(lp.userName || 'T')[0].toUpperCase()}
+                            </Avatar>
+                          ))}
+                        </AvatarGroup>
+                      ) : (
+                        <Users size={14} />
+                      )}
+                      <Typography variant="caption" fontWeight={700} sx={{ color: '#FFFFFF' }}>
+                        {totalLikesDisplay > 0
+                          ? `Liked by ${totalLikesDisplay}`
+                          : 'Activity (0)'}
+                      </Typography>
+                    </Stack>
+                  </Button>
+                ) : (
+                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.72)', fontWeight: 600 }}>
+                    {activeGroup && activeGroup.stories.length > 1
+                      ? `${activeStoryIndexInGroup + 1} / ${activeGroup.stories.length} • `
+                      : ''}
+                    Double-tap to ❤️
+                  </Typography>
+                )}
 
+                {/* Right: Persistent Total Like Count Visible to Everyone */}
                 <IconButton
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
@@ -1835,11 +2263,140 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                     color={viewerHasLiked ? '#EF4444' : '#FFFFFF'}
                   />
                   <Typography variant="caption" fontWeight={800} sx={{ color: '#FFFFFF' }}>
-                    {viewingStory.likesCount || 0}
+                    {totalLikesDisplay}
                   </Typography>
                 </IconButton>
               </Stack>
             </Box>
+
+            {/* INSTAGRAM-STYLE "LIKED BY" PROFILE DRAWER (OWNER & ADMIN ONLY) */}
+            {likesSheetOpen && canSeeLikeProfiles && (
+              <Box
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLikesSheetOpen(false);
+                }}
+                sx={{
+                  position: 'absolute',
+                  inset: 0,
+                  bgcolor: 'rgba(0,0,0,0.58)',
+                  backdropFilter: 'blur(4px)',
+                  zIndex: 12,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'flex-end',
+                }}
+              >
+                <Paper
+                  onClick={(e) => e.stopPropagation()}
+                  elevation={8}
+                  sx={{
+                    bgcolor: '#18181B',
+                    color: '#FFFFFF',
+                    borderTopLeftRadius: 20,
+                    borderTopRightRadius: 20,
+                    p: 2,
+                    maxHeight: '68%',
+                    overflowY: 'auto',
+                    borderTop: '1px solid rgba(255,255,255,0.14)',
+                  }}
+                >
+                  <Box
+                    sx={{
+                      width: 40,
+                      height: 4,
+                      borderRadius: 99,
+                      bgcolor: 'rgba(255,255,255,0.3)',
+                      mx: 'auto',
+                      mb: 1.5,
+                    }}
+                  />
+
+                  <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5 }}>
+                    <Stack direction="row" spacing={1} alignItems="center">
+                      <Heart size={18} fill="#EF4444" color="#EF4444" />
+                      <Typography variant="subtitle1" fontWeight={800}>
+                        Liked by ({totalLikesDisplay})
+                      </Typography>
+                      <Chip
+                        size="small"
+                        label={isAdminViewer ? 'Admin View' : 'Your Story'}
+                        sx={{
+                          height: 19,
+                          fontSize: '0.62rem',
+                          fontWeight: 800,
+                          bgcolor: 'rgba(251,191,36,0.2)',
+                          color: '#FDE68A',
+                        }}
+                      />
+                    </Stack>
+                    <IconButton
+                      size="small"
+                      onClick={() => setLikesSheetOpen(false)}
+                      sx={{ color: 'rgba(255,255,255,0.7)' }}
+                    >
+                      <X size={18} />
+                    </IconButton>
+                  </Stack>
+
+                  {likedProfiles.length === 0 ? (
+                    <Box sx={{ py: 3, textAlign: 'center', color: 'rgba(255,255,255,0.68)' }}>
+                      <Typography variant="body2" fontWeight={600}>
+                        {totalLikesDisplay > 0
+                          ? `${totalLikesDisplay} likes saved. Naye likes par user profile yahan dikhegi.`
+                          : 'Abhi tak kisi ne like nahi kiya hai.'}
+                      </Typography>
+                    </Box>
+                  ) : (
+                    <Stack spacing={1}>
+                      {likedProfiles.map((lp, idx) => (
+                        <Stack
+                          key={lp.viewerKey || idx}
+                          direction="row"
+                          justifyContent="space-between"
+                          alignItems="center"
+                          sx={{
+                            p: 1,
+                            borderRadius: 2.5,
+                            bgcolor: 'rgba(255,255,255,0.06)',
+                          }}
+                        >
+                          <Stack direction="row" spacing={1.25} alignItems="center" sx={{ minWidth: 0 }}>
+                            <Avatar
+                              sx={{
+                                width: 38,
+                                height: 38,
+                                bgcolor: '#9A3412',
+                                color: '#FFFFFF',
+                                fontWeight: 800,
+                                fontSize: '0.95rem',
+                              }}
+                            >
+                              {(lp.userName || 'T')[0].toUpperCase()}
+                            </Avatar>
+                            <Box sx={{ minWidth: 0 }}>
+                              <Typography variant="body2" fontWeight={700} noWrap>
+                                {lp.userName || 'Tapri Guest'}
+                              </Typography>
+                              <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.62)' }}>
+                                {lp.userPhone
+                                  ? isAdminViewer
+                                    ? lp.userPhone
+                                    : `••••••${String(lp.userPhone).slice(-4)}`
+                                  : 'Tapri Visitor'}
+                                {lp.likedAt ? ` • ${formatTimeAgo(lp.likedAt)}` : ''}
+                              </Typography>
+                            </Box>
+                          </Stack>
+                          <Heart size={15} fill="#EF4444" color="#EF4444" />
+                        </Stack>
+                      ))}
+                    </Stack>
+                  )}
+                </Paper>
+              </Box>
+            )}
           </Box>
         )}
       </Dialog>
@@ -1950,7 +2507,6 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
           {/* TOP BAR: CLOSE + LIVE NAME/MUSIC PREVIEW + INSTAGRAM TOOL ICONS */}
           <Box sx={{ position: 'relative', zIndex: 6, p: 1.5 }}>
             <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={1}>
-              {/* Left: Close + Live Header Preview */}
               <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
                 <IconButton
                   onClick={closeStudioModal}
@@ -1985,7 +2541,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                     >
                       <MusicEqualizer color="#FDE68A" size={10} />
                       <Typography variant="caption" noWrap sx={{ color: '#FDE68A', fontWeight: 600 }}>
-                        {storyForm.music.title}
+                        {storyForm.music.title} ({formatAudioTime(currentClipStart)})
                       </Typography>
                     </Stack>
                   ) : (
@@ -1996,7 +2552,6 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 </Box>
               </Stack>
 
-              {/* Right: Instagram Toolbar Icons (+ Media, Music, Dish, Theme, Timer) */}
               <Stack direction="row" spacing={0.75} alignItems="center">
                 <Tooltip title="Select Photo or Video (+)">
                   <IconButton
@@ -2015,7 +2570,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                   </IconButton>
                 </Tooltip>
 
-                <Tooltip title="Add / Change Music">
+                <Tooltip title="Add / Trim Music">
                   <IconButton
                     onClick={() => setStudioSheet((s) => (s === 'music' ? null : 'music'))}
                     size="small"
@@ -2109,7 +2664,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
             )}
           </Box>
 
-          {/* CENTER STAGE: + PICKER (IF NO MEDIA YET) OR TEXT STORY PREVIEW */}
+          {/* CENTER STAGE: + PICKER OR TEXT STORY PREVIEW */}
           <Box
             sx={{
               position: 'relative',
@@ -2186,7 +2741,6 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                   </Typography>
                 </Box>
 
-                {/* Quick Media & Music Pills */}
                 <Stack direction="row" spacing={1} flexWrap="wrap" justifyContent="center">
                   <Button
                     size="small"
@@ -2241,7 +2795,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
             ) : null}
           </Box>
 
-          {/* BOTTOM COMPOSER BAR: CAPTION + NAME + SHARE TO STORY */}
+          {/* BOTTOM COMPOSER BAR */}
           <Box sx={{ position: 'relative', zIndex: 6, p: 1.75 }}>
             {storyForm.dishName && (
               <Chip
@@ -2332,7 +2886,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
             </Stack>
           </Box>
 
-          {/* SLIDE-UP INSTAGRAM MUSIC / DISH / DURATION SHEETS */}
+          {/* SLIDE-UP INSTAGRAM MUSIC (WITH PART SCRUBBER) / DISH / DURATION SHEETS */}
           {studioSheet && (
             <Box
               onClick={() => setStudioSheet(null)}
@@ -2356,7 +2910,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                   borderTopLeftRadius: 20,
                   borderTopRightRadius: 20,
                   p: 2,
-                  maxHeight: '72%',
+                  maxHeight: '78%',
                   overflowY: 'auto',
                   borderTop: '1px solid rgba(255,255,255,0.14)',
                 }}
@@ -2378,7 +2932,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                       <Stack direction="row" spacing={1} alignItems="center">
                         <Music size={18} color="#FBBF24" />
                         <Typography variant="subtitle1" fontWeight={800}>
-                          Add Music to Story
+                          Music &amp; Line Selector
                         </Typography>
                       </Stack>
                       <IconButton
@@ -2392,6 +2946,150 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                         <X size={18} />
                       </IconButton>
                     </Stack>
+
+                    {/* INSTAGRAM-STYLE SONG PART / LINE SCRUBBER */}
+                    {storyForm.musicTrackId && storyForm.music?.audioUrl && (
+                      <Paper
+                        elevation={0}
+                        sx={{
+                          p: 1.5,
+                          mb: 1.75,
+                          borderRadius: 3,
+                          bgcolor: 'rgba(251, 191, 36, 0.1)',
+                          border: '1px solid rgba(251, 191, 36, 0.45)',
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1 }}>
+                          <Box sx={{ minWidth: 0 }}>
+                            <Typography variant="caption" sx={{ color: '#FDE68A', fontWeight: 800 }}>
+                              SELECTED PART ({STORY_CLIP_SECONDS}s)
+                            </Typography>
+                            <Typography variant="body2" fontWeight={800} noWrap>
+                              {formatAudioTime(currentClipStart)} —{' '}
+                              {formatAudioTime(
+                                Math.min(selectedTrackDuration, currentClipStart + STORY_CLIP_SECONDS)
+                              )}
+                            </Typography>
+                          </Box>
+
+                          <Button
+                            size="small"
+                            variant="contained"
+                            startIcon={<RotateCcw size={13} />}
+                            onClick={() => {
+                              const track = MUSIC_PRESETS.find(
+                                (m) => m.id === storyForm.musicTrackId
+                              );
+                              if (track) startPreviewTrackAt(track, currentClipStart);
+                            }}
+                            sx={{
+                              bgcolor: '#FBBF24',
+                              color: '#09090B',
+                              fontWeight: 800,
+                              fontSize: '0.7rem',
+                              borderRadius: 99,
+                              textTransform: 'none',
+                              '&:hover': { bgcolor: '#F59E0B' },
+                            }}
+                          >
+                            Play Part
+                          </Button>
+                        </Stack>
+
+                        {/* Visual Audio Waveform Bars */}
+                        <Box
+                          sx={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '3px',
+                            height: 36,
+                            px: 0.5,
+                            mb: 0.5,
+                          }}
+                        >
+                          {WAVEFORM_HEIGHTS.map((h, idx) => {
+                            const barStart = (idx / WAVEFORM_HEIGHTS.length) * selectedTrackDuration;
+                            const inClipWindow =
+                              barStart >= currentClipStart &&
+                              barStart <= currentClipStart + STORY_CLIP_SECONDS;
+                            return (
+                              <Box
+                                key={idx}
+                                sx={{
+                                  flex: 1,
+                                  height: `${h}%`,
+                                  borderRadius: 99,
+                                  bgcolor: inClipWindow ? '#FBBF24' : 'rgba(255,255,255,0.24)',
+                                  transition: 'background-color 0.15s ease',
+                                }}
+                              />
+                            );
+                          })}
+                        </Box>
+
+                        <Slider
+                          size="small"
+                          min={0}
+                          max={maxClipStart}
+                          value={currentClipStart}
+                          onChange={(_, val) => handleMusicStartTimeChange(val)}
+                          sx={{
+                            color: '#FBBF24',
+                            '& .MuiSlider-thumb': { width: 16, height: 16 },
+                          }}
+                        />
+
+                        <Stack direction="row" justifyContent="space-between" alignItems="center">
+                          <Stack direction="row" spacing={0.75}>
+                            <Chip
+                              size="small"
+                              label="-10s"
+                              onClick={() => handleMusicStartTimeChange(currentClipStart - 10)}
+                              sx={{
+                                height: 22,
+                                fontSize: '0.68rem',
+                                fontWeight: 700,
+                                bgcolor: 'rgba(255,255,255,0.14)',
+                                color: '#FFFFFF',
+                              }}
+                            />
+                            <Chip
+                              size="small"
+                              label="+10s"
+                              onClick={() =>
+                                handleMusicStartTimeChange(
+                                  Math.min(maxClipStart, currentClipStart + 10)
+                                )
+                              }
+                              sx={{
+                                height: 22,
+                                fontSize: '0.68rem',
+                                fontWeight: 700,
+                                bgcolor: 'rgba(255,255,255,0.14)',
+                                color: '#FFFFFF',
+                              }}
+                            />
+                          </Stack>
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              stopPreviewAudio();
+                              setStudioSheet(null);
+                            }}
+                            sx={{
+                              color: '#FDE68A',
+                              fontWeight: 800,
+                              textTransform: 'none',
+                              fontSize: '0.78rem',
+                            }}
+                          >
+                            Done ✓
+                          </Button>
+                        </Stack>
+                      </Paper>
+                    )}
 
                     <Stack spacing={1}>
                       {MUSIC_PRESETS.map((track) => {
@@ -2519,7 +3217,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                     <TextField
                       fullWidth
                       size="small"
-                      label="Phone (Optional — Edit/Delete Ownership)"
+                      label="Phone (Optional — Edit/Delete & Like Profiles)"
                       placeholder="10-digit mobile"
                       value={storyForm.userPhone}
                       onChange={(e) => setStoryForm((p) => ({ ...p, userPhone: e.target.value }))}
