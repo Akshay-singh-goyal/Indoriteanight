@@ -50,6 +50,28 @@ function formatRuleBadge(rule) {
     : `${skuTag}${nameTag}: ₹${rule.discountValue} OFF`;
 }
 
+function rulesMatchProduct(rule, prod) {
+  const pid = String(prod._id || prod.id || '').trim();
+  const pSku = String(prod.sku || '').trim().toUpperCase();
+  const pName = String(prod.name || '').trim().toLowerCase();
+
+  return Boolean(
+    (pid && rule.productId && String(rule.productId).trim() === pid) ||
+      (pSku && rule.sku && String(rule.sku).trim().toUpperCase() === pSku) ||
+      (pName && rule.productName && String(rule.productName).trim().toLowerCase() === pName)
+  );
+}
+
+function rulesAreSame(a, b) {
+  return Boolean(
+    (a.productId && b.productId && String(a.productId) === String(b.productId)) ||
+      (a.sku && b.sku && String(a.sku).toUpperCase() === String(b.sku).toUpperCase()) ||
+      (a.productName &&
+        b.productName &&
+        String(a.productName).trim().toLowerCase() === String(b.productName).trim().toLowerCase())
+  );
+}
+
 export function CouponsTab({
   coupons = [],
   products = [],
@@ -63,7 +85,6 @@ export function CouponsTab({
   const [searchTerm, setSearchTerm] = useState('');
   const [tncModalCoupon, setTncModalCoupon] = useState(null);
 
-  // Fallback menu loader if products prop is not passed from AdminDashboardPanel
   const [fetchedProducts, setFetchedProducts] = useState([]);
   const [itemSearch, setItemSearch] = useState('');
   const [rowDrafts, setRowDrafts] = useState({});
@@ -175,12 +196,7 @@ export function CouponsTab({
       discountValue: val,
     };
 
-    const existingIdx = itemRules.findIndex(
-      (r) =>
-        (pid && r.productId && String(r.productId) === pid) ||
-        (sku && r.sku && String(r.sku).toUpperCase() === sku)
-    );
-
+    const existingIdx = itemRules.findIndex((r) => rulesAreSame(r, nextRule));
     const nextRules =
       existingIdx >= 0
         ? itemRules.map((r, idx) => (idx === existingIdx ? nextRule : r))
@@ -193,13 +209,7 @@ export function CouponsTab({
   const handleRemoveItemRule = (rule) => {
     setCouponForm({
       ...couponForm,
-      itemRules: itemRules.filter(
-        (r) =>
-          !(
-            (rule.productId && r.productId && String(r.productId) === String(rule.productId)) ||
-            (rule.sku && r.sku && String(r.sku).toUpperCase() === String(rule.sku).toUpperCase())
-          )
-      ),
+      itemRules: itemRules.filter((r) => !rulesAreSame(r, rule)),
     });
   };
 
@@ -221,9 +231,9 @@ export function CouponsTab({
 
     const cleanedRules = isItemWise
       ? itemRules.map((r) => ({
-          ...(r.productId ? { productId: r.productId } : {}),
+          productId: r.productId ? String(r.productId) : '',
           sku: String(r.sku || '').trim().toUpperCase(),
-          productName: r.productName,
+          productName: String(r.productName || '').trim(),
           discountType: r.discountType === 'PERCENTAGE' ? 'PERCENTAGE' : 'FLAT',
           discountValue: Number(r.discountValue) || 0,
         }))
@@ -233,13 +243,15 @@ export function CouponsTab({
       ? `Item-wise offer: ${cleanedRules.map(formatRuleBadge).join(', ')}. `
       : '';
 
+    const minOrderVal = Number(couponForm.minOrderValue) || 0;
+
     setCreating(true);
     try {
       await erpApi.createCoupon({
         ...couponForm,
         code: cleanCode,
         discountValue: isItemWise ? 0 : Number(couponForm.discountValue) || 0,
-        minOrderValue: Number(couponForm.minOrderValue) || 0,
+        minOrderValue: minOrderVal,
         maxDiscount: Number(couponForm.maxDiscount) || 0,
         usageLimit: Number(couponForm.usageLimit) || 100,
         oneTimePerUser: Boolean(oneTimePerUser),
@@ -250,7 +262,7 @@ export function CouponsTab({
           termsText.trim() ||
           `${autoItemTerms}${
             oneTimePerUser ? 'Valid 1 time per user. ' : ''
-          }Minimum order ₹${Number(couponForm.minOrderValue) || 0}.`,
+          }${minOrderVal > 0 ? `Minimum order ₹${minOrderVal}.` : 'No minimum order required.'}`,
       });
 
       setCouponForm({
@@ -335,7 +347,23 @@ export function CouponsTab({
             <Select
               label="Discount Type"
               value={couponForm.discountType || 'PERCENTAGE'}
-              onChange={(e) => setCouponForm({ ...couponForm, discountType: e.target.value })}
+              onChange={(e) => {
+                const nextType = e.target.value;
+                setCouponForm({
+                  ...couponForm,
+                  discountType: nextType,
+                  ...(nextType === 'ITEM_WISE'
+                    ? {
+                        minOrderValue: 0,
+                        maxDiscount: 0,
+                        applyPerUnit: couponForm.applyPerUnit !== false,
+                        itemRules: Array.isArray(couponForm.itemRules)
+                          ? couponForm.itemRules
+                          : [],
+                      }
+                    : {}),
+                });
+              }}
             >
               <MenuItem value="PERCENTAGE">Percentage (%)</MenuItem>
               <MenuItem value="FLAT">Flat (₹)</MenuItem>
@@ -375,8 +403,8 @@ export function CouponsTab({
             size="small"
             type="number"
             inputProps={{ min: 0 }}
-            label="Min Order ₹"
-            value={couponForm.minOrderValue ?? 199}
+            label="Min Order ₹ (0 = No Min)"
+            value={couponForm.minOrderValue ?? (isItemWise ? 0 : 199)}
             onChange={(e) => setCouponForm({ ...couponForm, minOrderValue: e.target.value })}
           />
 
@@ -385,7 +413,7 @@ export function CouponsTab({
             type="number"
             inputProps={{ min: 0 }}
             label="Max Discount Cap ₹ (0 = No Cap)"
-            value={couponForm.maxDiscount ?? 100}
+            value={couponForm.maxDiscount ?? (isItemWise ? 0 : 100)}
             onChange={(e) => setCouponForm({ ...couponForm, maxDiscount: e.target.value })}
           />
 
@@ -457,7 +485,7 @@ export function CouponsTab({
                   Menu Item List &amp; SKU Wise Discount Setup
                 </Typography>
                 <Typography variant="caption" color="text.secondary">
-                  SKU code ya item name search karein, list me se item ke saamne Flat (₹) / % discount daalkar Add karein.
+                  Selected items par discount milega — agar customer cart me bina discount wale items bhi add kare toh bhi coupon apply hoga.
                 </Typography>
               </Box>
               <FormControlLabel
@@ -521,6 +549,7 @@ export function CouponsTab({
                         </Typography>
                         {itemSearch.trim() && (
                           <Button
+                            type="button"
                             size="small"
                             variant="outlined"
                             sx={{ mt: 1 }}
@@ -547,11 +576,7 @@ export function CouponsTab({
                       const pid = String(prod._id || prod.id || '');
                       const pSku = String(prod.sku || '').trim().toUpperCase();
                       const key = pid || pSku || prod.name;
-                      const existingRule = itemRules.find(
-                        (r) =>
-                          (pid && r.productId && String(r.productId) === pid) ||
-                          (pSku && r.sku && String(r.sku).toUpperCase() === pSku)
-                      );
+                      const existingRule = itemRules.find((r) => rulesMatchProduct(r, prod));
                       const draft = getDraftForProduct(prod, existingRule);
                       const exactSkuMatch =
                         itemSearch.trim() &&
@@ -643,7 +668,7 @@ export function CouponsTab({
                 <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
                   {itemRules.map((rule, idx) => (
                     <Chip
-                      key={rule.productId || rule.sku || idx}
+                      key={rule.productId || rule.sku || rule.productName || idx}
                       label={formatRuleBadge(rule)}
                       onDelete={() => handleRemoveItemRule(rule)}
                       color="warning"

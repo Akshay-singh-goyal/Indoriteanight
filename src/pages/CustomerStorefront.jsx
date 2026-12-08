@@ -1176,6 +1176,13 @@ export default function CustomerStorefront() {
         code: couponCode.trim().toUpperCase(),
         subtotal,
         phone: cleanPhone,
+        items: cart.map((c) => ({
+          productId: c.productId,
+          sku: c.sku || '',
+          name: c.name,
+          qty: Math.max(1, Number(c.qty) || 1),
+          price: Number(c.unitPrice ?? c.price ?? 0),
+        })),
       });
       setAppliedCoupon({ ...res.coupon, forSubtotal: subtotal });
       showToast('success', `Coupon ${res.coupon.code} applied (₹${res.coupon.discountAmount} off).`);
@@ -1184,7 +1191,6 @@ export default function CustomerStorefront() {
       showToast('error', err?.message || 'Coupon apply nahi ho paya.');
     }
   };
-
   const handlePlaceOrder = async (e) => {
     if (e) e.preventDefault();
     if (placingOrder) return;
