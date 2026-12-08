@@ -49,12 +49,21 @@ import {
   Send,
   Users,
   RotateCcw,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  Minimize2,
+  Move,
 } from 'lucide-react';
 import { http } from '../services/api';
 
 const STORY_DURATION_MS = 30000;
 const STORY_CLIP_SECONDS = 30;
 const MAX_VIDEO_SECONDS = 30;
+const MIN_MEDIA_ZOOM = 0.5;
+const MAX_MEDIA_ZOOM = 2.6;
+const ZOOM_STEP = 0.15;
+
 const SEEN_STORIES_KEY = 'tapri_seen_story_ids_v1';
 const LIKED_STORIES_KEY = 'tapri_liked_story_ids_v1';
 const OWNER_STORIES_KEY = 'tapri_owned_story_ids_v1';
@@ -159,6 +168,12 @@ const CHAI_UI = {
     'linear-gradient(45deg, #FBBF24 0%, #F97316 32%, #E11D48 68%, #9333EA 100%)',
 };
 
+const clampZoom = (val) =>
+  Math.round(Math.min(MAX_MEDIA_ZOOM, Math.max(MIN_MEDIA_ZOOM, Number(val) || 1)) * 100) / 100;
+
+const clampOffset = (val, limit = 260) =>
+  Math.round(Math.min(limit, Math.max(-limit, Number(val) || 0)));
+
 const normalizePhone = (phone = '') => String(phone).replace(/\D/g, '').slice(-10);
 
 function getCustomerProfileFallback() {
@@ -216,7 +231,10 @@ function detectIsAdmin() {
     if (!rawUser) return true;
     const parsed = JSON.parse(rawUser);
     const role = String(parsed?.role || '').toLowerCase();
-    return ['admin', 'owner', 'superadmin', 'super_admin', 'manager', 'staff'].includes(role) || Boolean(parsed?.email);
+    return (
+      ['admin', 'owner', 'superadmin', 'super_admin', 'manager', 'staff'].includes(role) ||
+      Boolean(parsed?.email)
+    );
   } catch (_) {
     return false;
   }
@@ -319,6 +337,99 @@ function validateVideoUnder30Sec(file) {
   });
 }
 
+function loadImageForCanvas(source) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    let objectUrl = '';
+
+    img.onload = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      reject(new Error('Image load failed for framing.'));
+    };
+
+    if (source instanceof File || source instanceof Blob) {
+      objectUrl = URL.createObjectURL(source);
+      img.src = objectUrl;
+    } else {
+      img.crossOrigin = 'anonymous';
+      img.src = source;
+    }
+  });
+}
+
+async function bakeFramedStoryImage(
+  source,
+  {
+    mediaFit = 'contain',
+    mediaZoom = 1,
+    mediaOffsetX = 0,
+    mediaOffsetY = 0,
+    bgColor = '#29150A',
+    stageWidth = 420,
+    stageHeight = 740,
+  }
+) {
+  const img = await loadImageForCanvas(source);
+  const iw = img.naturalWidth || img.width;
+  const ih = img.naturalHeight || img.height;
+  if (!iw || !ih) throw new Error('Invalid image dimensions.');
+
+  const safeStageW = Math.max(240, Number(stageWidth) || 420);
+  const safeStageH = Math.max(400, Number(stageHeight) || 740);
+  const canvasW = 1080;
+  const canvasH = Math.round(canvasW * (safeStageH / safeStageW));
+  const scaleToCanvas = canvasW / safeStageW;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasW;
+  canvas.height = canvasH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable.');
+
+  // Base solid + ambient blurred backdrop so zoomed-out edges look Instagram-clean
+  ctx.fillStyle = bgColor || '#09090B';
+  ctx.fillRect(0, 0, canvasW, canvasH);
+
+  const coverScale = Math.max(canvasW / iw, canvasH / ih);
+  const bgW = iw * coverScale * 1.08;
+  const bgH = ih * coverScale * 1.08;
+  ctx.save();
+  try {
+    ctx.filter = 'blur(32px) brightness(0.42)';
+  } catch (_) {}
+  ctx.drawImage(img, (canvasW - bgW) / 2, (canvasH - bgH) / 2, bgW, bgH);
+  ctx.restore();
+
+  const baseScale =
+    mediaFit === 'cover' ? Math.max(canvasW / iw, canvasH / ih) : Math.min(canvasW / iw, canvasH / ih);
+  const drawW = iw * baseScale;
+  const drawH = ih * baseScale;
+
+  ctx.save();
+  ctx.translate(
+    canvasW / 2 + Number(mediaOffsetX || 0) * scaleToCanvas,
+    canvasH / 2 + Number(mediaOffsetY || 0) * scaleToCanvas
+  );
+  ctx.scale(clampZoom(mediaZoom), clampZoom(mediaZoom));
+  ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+  ctx.restore();
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) reject(new Error('Could not export framed image.'));
+        else resolve(blob);
+      },
+      'image/jpeg',
+      0.92
+    );
+  });
+}
+
 const getInitialStoryForm = () => ({
   userName: getSavedUserName(),
   userPhone: getSavedPhone(),
@@ -326,6 +437,10 @@ const getInitialStoryForm = () => ({
   rating: 5,
   mediaType: 'image',
   mediaUrl: '',
+  mediaFit: 'contain',
+  mediaZoom: 1,
+  mediaOffsetX: 0,
+  mediaOffsetY: 0,
   caption: '',
   bgColor: '#29150A',
   durationMinutes: 1440,
@@ -409,6 +524,11 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
   const [likesSheetOpen, setLikesSheetOpen] = useState(false);
   const [heartBurst, setHeartBurst] = useState(false);
 
+  // Viewer zoom / pan state (default 'contain' 1x so nothing over-zooms automatically)
+  const [viewerFit, setViewerFit] = useState('contain');
+  const [viewerZoom, setViewerZoom] = useState(1);
+  const [viewerOffset, setViewerOffset] = useState({ x: 0, y: 0 });
+
   const [submitting, setSubmitting] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState('');
@@ -417,6 +537,27 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
   const previewAudioRef = useRef(null);
   const viewerVideoRef = useRef(null);
   const mediaInputRef = useRef(null);
+  const studioStageRef = useRef(null);
+  const originalImageFileRef = useRef(null);
+  const framingDirtyRef = useRef(false);
+
+  const studioDragRef = useRef({
+    active: false,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+  });
+
+  const viewerDragRef = useRef({
+    active: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+  });
+
   const elapsedRef = useRef(0);
   const lastTapRef = useRef(0);
   const singleTapTimerRef = useRef(null);
@@ -528,6 +669,9 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
     setLikesSheetOpen(false);
     setIsPaused(false);
     setHeartBurst(false);
+    setViewerFit('contain');
+    setViewerZoom(1);
+    setViewerOffset({ x: 0, y: 0 });
     const el = audioRef.current;
     if (el) {
       el.pause();
@@ -547,6 +691,12 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
       setLikesSheetOpen(false);
       setIsPaused(false);
       setHeartBurst(false);
+      setViewerFit(story.mediaFit === 'cover' ? 'cover' : 'contain');
+      setViewerZoom(clampZoom(story.mediaZoom || 1));
+      setViewerOffset({
+        x: clampOffset(story.mediaOffsetX || 0),
+        y: clampOffset(story.mediaOffsetY || 0),
+      });
       elapsedRef.current = 0;
       setStoryProgress(0);
       setViewingStoryId(story._id);
@@ -604,7 +754,14 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
     if (audioRef.current) {
       audioRef.current.currentTime = Number(viewingStory?.music?.startTime || 0);
     }
-  }, [activeGroup, activeStoryIndexInGroup, activeGroupIndex, groupedUsers, handleOpenStory, viewingStory]);
+  }, [
+    activeGroup,
+    activeStoryIndexInGroup,
+    activeGroupIndex,
+    groupedUsers,
+    handleOpenStory,
+    viewingStory,
+  ]);
 
   const viewerModalBusy = isPaused || Boolean(menuAnchorEl) || likesSheetOpen;
 
@@ -738,12 +895,16 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
   const closeStudioModal = () => {
     if (submitting) return;
     stopPreviewAudio();
+    originalImageFileRef.current = null;
+    framingDirtyRef.current = false;
     setStudioSheet(null);
     setStoryModalOpen(false);
   };
 
   const openCreateModal = (initialMode = 'image') => {
     stopPreviewAudio();
+    originalImageFileRef.current = null;
+    framingDirtyRef.current = false;
     setEditingStoryId(null);
     setStoryForm({
       ...getInitialStoryForm(),
@@ -757,6 +918,8 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
   const openEditModal = (story) => {
     if (!canManageStory(story)) return;
     stopPreviewAudio();
+    originalImageFileRef.current = null;
+    framingDirtyRef.current = false;
     setMenuAnchorEl(null);
     setLikesSheetOpen(false);
     const matchedPreset = MUSIC_PRESETS.find(
@@ -783,6 +946,10 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
       rating: story.rating || 5,
       mediaType: story.mediaType || 'image',
       mediaUrl: story.mediaUrl || '',
+      mediaFit: story.mediaFit === 'cover' ? 'cover' : 'contain',
+      mediaZoom: clampZoom(story.mediaZoom || 1),
+      mediaOffsetX: clampOffset(story.mediaOffsetX || 0),
+      mediaOffsetY: clampOffset(story.mediaOffsetY || 0),
       caption: story.caption || '',
       bgColor: story.bgColor || '#29150A',
       durationMinutes: remainingMins,
@@ -806,6 +973,110 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
     if (!mediaInputRef.current) return;
     mediaInputRef.current.accept = accept;
     mediaInputRef.current.click();
+  };
+
+  // Studio Zoom / Fit / Pan handlers
+  const handleStudioZoomStep = (delta) => {
+    framingDirtyRef.current = true;
+    setStoryForm((prev) => ({
+      ...prev,
+      mediaZoom: clampZoom(Number(prev.mediaZoom || 1) + delta),
+    }));
+  };
+
+  const handleStudioZoomSlider = (_, val) => {
+    framingDirtyRef.current = true;
+    setStoryForm((prev) => ({
+      ...prev,
+      mediaZoom: clampZoom(val),
+    }));
+  };
+
+  const handleStudioToggleFit = () => {
+    framingDirtyRef.current = true;
+    setStoryForm((prev) => ({
+      ...prev,
+      mediaFit: prev.mediaFit === 'cover' ? 'contain' : 'cover',
+      mediaZoom: 1,
+      mediaOffsetX: 0,
+      mediaOffsetY: 0,
+    }));
+  };
+
+  const handleStudioResetFraming = () => {
+    framingDirtyRef.current = false;
+    setStoryForm((prev) => ({
+      ...prev,
+      mediaFit: 'contain',
+      mediaZoom: 1,
+      mediaOffsetX: 0,
+      mediaOffsetY: 0,
+    }));
+  };
+
+  const handleStudioStagePointerDown = (e) => {
+    if (!storyForm.mediaUrl || storyForm.mediaType === 'text' || studioSheet) return;
+    studioDragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: Number(storyForm.mediaOffsetX || 0),
+      originY: Number(storyForm.mediaOffsetY || 0),
+    };
+  };
+
+  const handleStudioStagePointerMove = (e) => {
+    if (!studioDragRef.current.active) return;
+    const dx = e.clientX - studioDragRef.current.startX;
+    const dy = e.clientY - studioDragRef.current.startY;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+      framingDirtyRef.current = true;
+    }
+    setStoryForm((prev) => ({
+      ...prev,
+      mediaOffsetX: clampOffset(studioDragRef.current.originX + dx),
+      mediaOffsetY: clampOffset(studioDragRef.current.originY + dy),
+    }));
+  };
+
+  const handleStudioStagePointerUp = () => {
+    studioDragRef.current.active = false;
+  };
+
+  const handleStudioWheel = (e) => {
+    if (!storyForm.mediaUrl || storyForm.mediaType === 'text' || studioSheet) return;
+    const delta = e.deltaY < 0 ? 0.08 : -0.08;
+    framingDirtyRef.current = true;
+    setStoryForm((prev) => ({
+      ...prev,
+      mediaZoom: clampZoom(Number(prev.mediaZoom || 1) + delta),
+    }));
+  };
+
+  // Viewer Zoom / Fit / Pan handlers
+  const handleViewerZoomStep = (delta, e) => {
+    e?.stopPropagation();
+    setViewerZoom((prev) => {
+      const next = clampZoom(prev + delta);
+      if (next <= 1 && viewerFit === 'contain') {
+        setViewerOffset({ x: 0, y: 0 });
+      }
+      return next;
+    });
+  };
+
+  const handleViewerToggleFit = (e) => {
+    e?.stopPropagation();
+    setViewerFit((prev) => (prev === 'cover' ? 'contain' : 'cover'));
+    setViewerZoom(1);
+    setViewerOffset({ x: 0, y: 0 });
+  };
+
+  const handleViewerResetZoom = (e) => {
+    e?.stopPropagation();
+    setViewerFit('contain');
+    setViewerZoom(1);
+    setViewerOffset({ x: 0, y: 0 });
   };
 
   const startPreviewTrackAt = (track, startSec = 0) => {
@@ -949,10 +1220,16 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
 
       const uploadedUrl = res?.imageUrl || res?.mediaUrl;
       if (res?.success && uploadedUrl) {
+        originalImageFileRef.current = isImage ? file : null;
+        framingDirtyRef.current = false;
         setStoryForm((prev) => ({
           ...prev,
           mediaType: isVideo ? 'video' : 'image',
           mediaUrl: uploadedUrl,
+          mediaFit: 'contain',
+          mediaZoom: 1,
+          mediaOffsetX: 0,
+          mediaOffsetY: 0,
         }));
       } else {
         throw new Error(res?.message || 'Media upload failed.');
@@ -995,8 +1272,62 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
       Math.max(1, Number(storyForm.durationMinutes) || 1440)
     );
 
+    setSubmitting(true);
+    setFeedbackMsg('');
+
+    let finalMediaUrl = storyForm.mediaUrl;
+    let finalMediaFit = storyForm.mediaFit || 'contain';
+    let finalMediaZoom = clampZoom(storyForm.mediaZoom || 1);
+    let finalMediaOffsetX = clampOffset(storyForm.mediaOffsetX || 0);
+    let finalMediaOffsetY = clampOffset(storyForm.mediaOffsetY || 0);
+
+    const hasCustomImageFraming =
+      storyForm.mediaType === 'image' &&
+      (framingDirtyRef.current ||
+        finalMediaFit === 'cover' ||
+        finalMediaZoom !== 1 ||
+        finalMediaOffsetX !== 0 ||
+        finalMediaOffsetY !== 0);
+
+    // If user adjusted image zoom/fit/pan, bake exact 9:16 framed JPEG so it displays identically everywhere
+    if (hasCustomImageFraming) {
+      try {
+        const source = originalImageFileRef.current || storyForm.mediaUrl;
+        const bakedBlob = await bakeFramedStoryImage(source, {
+          mediaFit: finalMediaFit,
+          mediaZoom: finalMediaZoom,
+          mediaOffsetX: finalMediaOffsetX,
+          mediaOffsetY: finalMediaOffsetY,
+          bgColor: storyForm.bgColor,
+          stageWidth: studioStageRef.current?.clientWidth || 420,
+          stageHeight: studioStageRef.current?.clientHeight || 740,
+        });
+
+        const framedForm = new FormData();
+        framedForm.append('image', bakedBlob, `story_framed_${Date.now()}.jpg`);
+        const uploadRes = await http.post('/upload/story-media', framedForm, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+        const uploadedFramedUrl = uploadRes?.imageUrl || uploadRes?.mediaUrl;
+        if (uploadRes?.success && uploadedFramedUrl) {
+          finalMediaUrl = uploadedFramedUrl;
+          finalMediaFit = 'contain';
+          finalMediaZoom = 1;
+          finalMediaOffsetX = 0;
+          finalMediaOffsetY = 0;
+        }
+      } catch (_) {
+        // Fallback: keep raw URL + zoom metadata
+      }
+    }
+
     const payload = {
       ...storyForm,
+      mediaUrl: finalMediaUrl,
+      mediaFit: finalMediaFit,
+      mediaZoom: finalMediaZoom,
+      mediaOffsetX: finalMediaOffsetX,
+      mediaOffsetY: finalMediaOffsetY,
       userName: cleanName,
       caption: storyForm.caption.trim() || `${cleanName}'s Chai Tapri vibe`,
       userPhone: cleanPhone,
@@ -1012,13 +1343,13 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
         : { title: '', artist: '', audioUrl: '', startTime: 0 },
     };
 
-    setSubmitting(true);
-    setFeedbackMsg('');
     try {
       if (editingStoryId) {
         const res = await http.patch(`/stories/feedback/${editingStoryId}`, payload);
         if (res?.success) {
           stopPreviewAudio();
+          originalImageFileRef.current = null;
+          framingDirtyRef.current = false;
           setStoryModalOpen(false);
           setEditingStoryId(null);
           setStoryForm(getInitialStoryForm());
@@ -1032,6 +1363,8 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
             setOwnedIds(addIdToList(OWNER_STORIES_KEY, createdId));
           }
           stopPreviewAudio();
+          originalImageFileRef.current = null;
+          framingDirtyRef.current = false;
           setStoryModalOpen(false);
           setStoryForm(getInitialStoryForm());
           await loadData();
@@ -1127,9 +1460,44 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
     } catch (_) {}
   };
 
-  // Single tap Left/Right navigation vs Double-Tap Heart Like
+  // Viewer Pointer Drag (when zoomed) + Single Tap Navigation + Double-Tap Heart Like
+  const handleViewerPointerDown = (e) => {
+    setIsPaused(true);
+    viewerDragRef.current = {
+      active: viewerZoom > 1 || viewerFit === 'cover',
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: viewerOffset.x,
+      originY: viewerOffset.y,
+    };
+  };
+
+  const handleViewerPointerMove = (e) => {
+    if (!viewerDragRef.current.active) return;
+    const dx = e.clientX - viewerDragRef.current.startX;
+    const dy = e.clientY - viewerDragRef.current.startY;
+    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) {
+      viewerDragRef.current.moved = true;
+      setViewerOffset({
+        x: clampOffset(viewerDragRef.current.originX + dx),
+        y: clampOffset(viewerDragRef.current.originY + dy),
+      });
+    }
+  };
+
+  const handleViewerPointerUp = () => {
+    setIsPaused(false);
+    viewerDragRef.current.active = false;
+  };
+
   const handleViewerZoneTap = (direction, e) => {
     e.stopPropagation();
+    if (viewerDragRef.current.moved) {
+      viewerDragRef.current.moved = false;
+      return;
+    }
+
     const now = Date.now();
     if (now - lastTapRef.current < 270) {
       if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
@@ -1179,6 +1547,22 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
   const selectedTrackDuration = trackDurations[storyForm.musicTrackId] || 180;
   const maxClipStart = Math.max(0, selectedTrackDuration - STORY_CLIP_SECONDS);
   const currentClipStart = Math.min(Number(storyForm.music?.startTime || 0), maxClipStart);
+
+  const studioHasMedia = Boolean(storyForm.mediaUrl && storyForm.mediaType !== 'text');
+  const studioFramingModified =
+    storyForm.mediaFit === 'cover' ||
+    Number(storyForm.mediaZoom || 1) !== 1 ||
+    Number(storyForm.mediaOffsetX || 0) !== 0 ||
+    Number(storyForm.mediaOffsetY || 0) !== 0;
+
+  const viewerHasMedia = Boolean(
+    viewingStory && viewingStory.mediaUrl && viewingStory.mediaType !== 'text'
+  );
+  const viewerFramingModified =
+    viewerFit === 'cover' ||
+    viewerZoom !== 1 ||
+    viewerOffset.x !== 0 ||
+    viewerOffset.y !== 0;
 
   return (
     <Box sx={{ mb: 2.5 }}>
@@ -1711,7 +2095,7 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
         </Box>
       )}
 
-      {/* ==================== INSTAGRAM FULL-BLEED 9:16 STORY VIEWER ==================== */}
+      {/* ==================== INSTAGRAM 9:16 STORY VIEWER ==================== */}
       <Dialog
         open={Boolean(viewingStory)}
         onClose={closeStoryViewer}
@@ -1738,9 +2122,10 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
       >
         {viewingStory && (
           <Box
-            onPointerDown={() => setIsPaused(true)}
-            onPointerUp={() => setIsPaused(false)}
-            onPointerCancel={() => setIsPaused(false)}
+            onPointerDown={handleViewerPointerDown}
+            onPointerMove={handleViewerPointerMove}
+            onPointerUp={handleViewerPointerUp}
+            onPointerCancel={handleViewerPointerUp}
             sx={{
               position: 'relative',
               width: '100%',
@@ -1750,14 +2135,35 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               justifyContent: 'space-between',
               overflow: 'hidden',
               userSelect: 'none',
-              touchAction: 'manipulation',
+              touchAction: 'none',
               background:
                 viewingStory.mediaType === 'text' || !viewingStory.mediaUrl
                   ? getGradientForHex(viewingStory.bgColor)
-                  : '#09090B',
+                  : getGradientForHex(viewingStory.bgColor || '#09090B'),
             }}
           >
-            {/* FULL-BLEED BACKGROUND MEDIA */}
+            {/* AMBIENT BLURRED BACKDROP FOR CONTAIN/ZOOM-OUT IMAGES */}
+            {viewingStory.mediaType === 'image' && viewingStory.mediaUrl && (
+              <Box
+                component="img"
+                src={viewingStory.mediaUrl}
+                alt=""
+                aria-hidden="true"
+                sx={{
+                  position: 'absolute',
+                  inset: -24,
+                  width: 'calc(100% + 48px)',
+                  height: 'calc(100% + 48px)',
+                  objectFit: 'cover',
+                  filter: 'blur(26px) brightness(0.42)',
+                  transform: 'scale(1.08)',
+                  zIndex: 0,
+                  pointerEvents: 'none',
+                }}
+              />
+            )}
+
+            {/* PROPER-FIT + ZOOMABLE MEDIA IN VIEWER */}
             {viewingStory.mediaType === 'video' && viewingStory.mediaUrl ? (
               <Box
                 ref={viewerVideoRef}
@@ -1773,7 +2179,10 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                   inset: 0,
                   width: '100%',
                   height: '100%',
-                  objectFit: 'cover',
+                  objectFit: viewerFit,
+                  transform: `translate(${viewerOffset.x}px, ${viewerOffset.y}px) scale(${viewerZoom})`,
+                  transformOrigin: 'center center',
+                  transition: viewerDragRef.current.active ? 'none' : 'transform 0.14s ease',
                   zIndex: 1,
                 }}
               />
@@ -1782,12 +2191,16 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                 component="img"
                 src={viewingStory.mediaUrl}
                 alt={viewingStory.dishName || viewingStory.userName || 'Story'}
+                draggable={false}
                 sx={{
                   position: 'absolute',
                   inset: 0,
                   width: '100%',
                   height: '100%',
-                  objectFit: 'cover',
+                  objectFit: viewerFit,
+                  transform: `translate(${viewerOffset.x}px, ${viewerOffset.y}px) scale(${viewerZoom})`,
+                  transformOrigin: 'center center',
+                  transition: viewerDragRef.current.active ? 'none' : 'transform 0.14s ease',
                   zIndex: 1,
                 }}
               />
@@ -1813,9 +2226,9 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                 bottom: 0,
                 left: 0,
                 right: 0,
-                height: 220,
+                height: 230,
                 background:
-                  'linear-gradient(0deg, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0.45) 55%, rgba(0,0,0,0) 100%)',
+                  'linear-gradient(0deg, rgba(0,0,0,0.9) 0%, rgba(0,0,0,0.48) 55%, rgba(0,0,0,0) 100%)',
                 zIndex: 2,
                 pointerEvents: 'none',
               }}
@@ -1850,11 +2263,11 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               sx={{
                 position: 'absolute',
                 top: 84,
-                bottom: 84,
+                bottom: 120,
                 left: 0,
                 width: '32%',
                 zIndex: 4,
-                cursor: 'pointer',
+                cursor: viewerZoom > 1 ? 'grab' : 'pointer',
               }}
             />
             <Box
@@ -1862,15 +2275,15 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               sx={{
                 position: 'absolute',
                 top: 84,
-                bottom: 84,
+                bottom: 120,
                 right: 0,
                 width: '68%',
                 zIndex: 4,
-                cursor: 'pointer',
+                cursor: viewerZoom > 1 ? 'grab' : 'pointer',
               }}
             />
 
-            {/* TOP PROGRESS (ONLY FOR CURRENT USER'S STORIES) + HEADER (NAME & MUSIC TOGETHER) */}
+            {/* TOP PROGRESS + HEADER */}
             <Box sx={{ position: 'relative', zIndex: 6, pt: 1.25, px: 1.5 }}>
               <Stack direction="row" spacing={0.5} sx={{ mb: 1.25 }}>
                 {(activeGroup?.stories || [viewingStory]).map((st, i) => {
@@ -1901,7 +2314,6 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               </Stack>
 
               <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
-                {/* Left: Avatar + Name + Music right under Name */}
                 <Stack direction="row" spacing={1.25} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
                   <Avatar
                     src={viewingStory.mediaType === 'image' ? viewingStory.mediaUrl : undefined}
@@ -1949,7 +2361,6 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                       )}
                     </Stack>
 
-                    {/* Music Track Directly With Name (Instagram Header Placement) */}
                     {viewingStory.music?.title ? (
                       <Stack
                         direction="row"
@@ -2002,7 +2413,6 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                   </Box>
                 </Stack>
 
-                {/* Right: Mute + Owner Menu + Close */}
                 <Stack direction="row" spacing={0.25} alignItems="center" sx={{ flexShrink: 0 }}>
                   {(viewingStory.music?.audioUrl || viewingStory.mediaType === 'video') && (
                     <IconButton
@@ -2072,7 +2482,10 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                   </ListItemIcon>
                   <ListItemText primary={`Liked By (${totalLikesDisplay})`} />
                 </MenuItem>
-                <MenuItem onClick={() => handleDeleteStory(viewingStory)} sx={{ color: 'error.main' }}>
+                <MenuItem
+                  onClick={() => handleDeleteStory(viewingStory)}
+                  sx={{ color: 'error.main' }}
+                >
                   <ListItemIcon sx={{ color: 'error.main' }}>
                     <Trash2 size={15} />
                   </ListItemIcon>
@@ -2124,8 +2537,91 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               </Box>
             )}
 
-            {/* BOTTOM OVERLAY: DISH TAG + CAPTION + LIKE COUNT & PRIVATE OWNER/ADMIN LIKERS */}
+            {/* BOTTOM OVERLAY: VIEWER ZOOM CONTROLS + DISH TAG + CAPTION + LIKE */}
             <Box sx={{ position: 'relative', zIndex: 6, px: 2, pb: 2, pt: 1 }}>
+              {viewerHasMedia && (
+                <Stack
+                  direction="row"
+                  spacing={0.5}
+                  alignItems="center"
+                  justifyContent="flex-end"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  sx={{ mb: 1 }}
+                >
+                  <Paper
+                    elevation={0}
+                    sx={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 0.25,
+                      px: 0.75,
+                      py: 0.25,
+                      borderRadius: 99,
+                      bgcolor: 'rgba(0,0,0,0.52)',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid rgba(255,255,255,0.18)',
+                    }}
+                  >
+                    <Tooltip title="Zoom Out">
+                      <span>
+                        <IconButton
+                          size="small"
+                          disabled={viewerZoom <= MIN_MEDIA_ZOOM}
+                          onClick={(e) => handleViewerZoomStep(-ZOOM_STEP, e)}
+                          sx={{ color: '#FFFFFF', p: 0.45, '&.Mui-disabled': { color: 'rgba(255,255,255,0.35)' } }}
+                        >
+                          <ZoomOut size={15} />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+
+                    <Typography
+                      variant="caption"
+                      fontWeight={800}
+                      sx={{ color: '#FDE68A', fontSize: '0.68rem', minWidth: 34, textAlign: 'center' }}
+                    >
+                      {Math.round(viewerZoom * 100)}%
+                    </Typography>
+
+                    <Tooltip title="Zoom In">
+                      <span>
+                        <IconButton
+                          size="small"
+                          disabled={viewerZoom >= MAX_MEDIA_ZOOM}
+                          onClick={(e) => handleViewerZoomStep(ZOOM_STEP, e)}
+                          sx={{ color: '#FFFFFF', p: 0.45, '&.Mui-disabled': { color: 'rgba(255,255,255,0.35)' } }}
+                        >
+                          <ZoomIn size={15} />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+
+                    <Tooltip title={viewerFit === 'cover' ? 'Fit Full Image' : 'Fill Screen'}>
+                      <IconButton
+                        size="small"
+                        onClick={handleViewerToggleFit}
+                        sx={{ color: '#FFFFFF', p: 0.45 }}
+                      >
+                        {viewerFit === 'cover' ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                      </IconButton>
+                    </Tooltip>
+
+                    {viewerFramingModified && (
+                      <Tooltip title="Reset Zoom">
+                        <IconButton
+                          size="small"
+                          onClick={handleViewerResetZoom}
+                          sx={{ color: '#FBBF24', p: 0.45 }}
+                        >
+                          <RotateCcw size={14} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
+                  </Paper>
+                </Stack>
+              )}
+
               {(viewingStory.dishName || viewingStory.rating) && (
                 <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1 }}>
                   {viewingStory.dishName && (
@@ -2178,7 +2674,6 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               )}
 
               <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
-                {/* Left: Owner & Admin see Liked-By Profile Avatars; Others only see counter */}
                 {canSeeLikeProfiles ? (
                   <Button
                     size="small"
@@ -2237,7 +2732,6 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                   </Typography>
                 )}
 
-                {/* Right: Persistent Total Like Count Visible to Everyone */}
                 <IconButton
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
@@ -2427,8 +2921,10 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
         }}
       >
         <Box
+          ref={studioStageRef}
           component="form"
           onSubmit={handleSaveStory}
+          onWheel={handleStudioWheel}
           sx={{
             position: 'relative',
             width: '100%',
@@ -2437,13 +2933,35 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
             flexDirection: 'column',
             justifyContent: 'space-between',
             overflow: 'hidden',
+            userSelect: 'none',
             background:
               storyForm.mediaType === 'text' || !storyForm.mediaUrl
                 ? getGradientForHex(storyForm.bgColor)
-                : '#09090B',
+                : getGradientForHex(storyForm.bgColor || '#09090B'),
           }}
         >
-          {/* LIVE FULL-BLEED MEDIA PREVIEW IN STUDIO */}
+          {/* AMBIENT BLURRED BACKDROP IN STUDIO SO CONTAIN/ZOOM-OUT NEVER LOOKS HARSH */}
+          {storyForm.mediaType === 'image' && storyForm.mediaUrl && (
+            <Box
+              component="img"
+              src={storyForm.mediaUrl}
+              alt=""
+              aria-hidden="true"
+              sx={{
+                position: 'absolute',
+                inset: -24,
+                width: 'calc(100% + 48px)',
+                height: 'calc(100% + 48px)',
+                objectFit: 'cover',
+                filter: 'blur(26px) brightness(0.42)',
+                transform: 'scale(1.08)',
+                zIndex: 0,
+                pointerEvents: 'none',
+              }}
+            />
+          )}
+
+          {/* LIVE FIT / ZOOM / DRAG-PAN MEDIA PREVIEW IN STUDIO */}
           {storyForm.mediaType === 'video' && storyForm.mediaUrl ? (
             <Box
               component="video"
@@ -2457,7 +2975,10 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                 inset: 0,
                 width: '100%',
                 height: '100%',
-                objectFit: 'cover',
+                objectFit: storyForm.mediaFit || 'contain',
+                transform: `translate(${storyForm.mediaOffsetX || 0}px, ${storyForm.mediaOffsetY || 0}px) scale(${storyForm.mediaZoom || 1})`,
+                transformOrigin: 'center center',
+                transition: studioDragRef.current.active ? 'none' : 'transform 0.14s ease',
                 zIndex: 1,
               }}
             />
@@ -2466,12 +2987,16 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               component="img"
               src={storyForm.mediaUrl}
               alt="Story preview"
+              draggable={false}
               sx={{
                 position: 'absolute',
                 inset: 0,
                 width: '100%',
                 height: '100%',
-                objectFit: 'cover',
+                objectFit: storyForm.mediaFit || 'contain',
+                transform: `translate(${storyForm.mediaOffsetX || 0}px, ${storyForm.mediaOffsetY || 0}px) scale(${storyForm.mediaZoom || 1})`,
+                transformOrigin: 'center center',
+                transition: studioDragRef.current.active ? 'none' : 'transform 0.14s ease',
                 zIndex: 1,
               }}
             />
@@ -2485,7 +3010,7 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               left: 0,
               right: 0,
               height: 120,
-              background: 'linear-gradient(180deg, rgba(0,0,0,0.7) 0%, rgba(0,0,0,0) 100%)',
+              background: 'linear-gradient(180deg, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0) 100%)',
               zIndex: 2,
               pointerEvents: 'none',
             }}
@@ -2496,9 +3021,9 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               bottom: 0,
               left: 0,
               right: 0,
-              height: 250,
+              height: 270,
               background:
-                'linear-gradient(0deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.55) 60%, rgba(0,0,0,0) 100%)',
+                'linear-gradient(0deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.58) 62%, rgba(0,0,0,0) 100%)',
               zIndex: 2,
               pointerEvents: 'none',
             }}
@@ -2664,8 +3189,12 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
             )}
           </Box>
 
-          {/* CENTER STAGE: + PICKER OR TEXT STORY PREVIEW */}
+          {/* CENTER STAGE: + PICKER, TEXT STORY, OR DRAG-TO-PAN ZONE */}
           <Box
+            onPointerDown={handleStudioStagePointerDown}
+            onPointerMove={handleStudioStagePointerMove}
+            onPointerUp={handleStudioStagePointerUp}
+            onPointerCancel={handleStudioStagePointerUp}
             sx={{
               position: 'relative',
               zIndex: 4,
@@ -2675,6 +3204,11 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
               alignItems: 'center',
               justifyContent: 'center',
               px: 3,
+              touchAction: studioHasMedia ? 'none' : 'auto',
+              cursor: studioHasMedia ? 'grab' : 'default',
+              '&:active': {
+                cursor: studioHasMedia ? 'grabbing' : 'default',
+              },
             }}
           >
             {uploadingMedia ? (
@@ -2795,8 +3329,144 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
             ) : null}
           </Box>
 
-          {/* BOTTOM COMPOSER BAR */}
+          {/* BOTTOM COMPOSER BAR + STUDIO ZOOM OUT / ZOOM IN / FIT CONTROLS */}
           <Box sx={{ position: 'relative', zIndex: 6, p: 1.75 }}>
+            {studioHasMedia && !uploadingMedia && (
+              <Paper
+                elevation={0}
+                onPointerDown={(e) => e.stopPropagation()}
+                sx={{
+                  px: 1.25,
+                  py: 0.65,
+                  mb: 1.1,
+                  borderRadius: 3,
+                  bgcolor: 'rgba(0,0,0,0.58)',
+                  backdropFilter: 'blur(10px)',
+                  border: '1px solid rgba(255,255,255,0.18)',
+                  color: '#FFFFFF',
+                }}
+              >
+                <Stack direction="row" spacing={0.75} alignItems="center">
+                  <Tooltip title="Zoom Out">
+                    <span>
+                      <IconButton
+                        size="small"
+                        disabled={Number(storyForm.mediaZoom || 1) <= MIN_MEDIA_ZOOM}
+                        onClick={() => handleStudioZoomStep(-ZOOM_STEP)}
+                        sx={{
+                          color: '#FFFFFF',
+                          p: 0.5,
+                          '&.Mui-disabled': { color: 'rgba(255,255,255,0.3)' },
+                        }}
+                      >
+                        <ZoomOut size={16} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+
+                  <Slider
+                    size="small"
+                    min={MIN_MEDIA_ZOOM}
+                    max={MAX_MEDIA_ZOOM}
+                    step={0.05}
+                    value={Number(storyForm.mediaZoom || 1)}
+                    onChange={handleStudioZoomSlider}
+                    sx={{
+                      flex: 1,
+                      color: '#FBBF24',
+                      py: 0.75,
+                      '& .MuiSlider-thumb': { width: 14, height: 14 },
+                    }}
+                  />
+
+                  <Tooltip title="Zoom In">
+                    <span>
+                      <IconButton
+                        size="small"
+                        disabled={Number(storyForm.mediaZoom || 1) >= MAX_MEDIA_ZOOM}
+                        onClick={() => handleStudioZoomStep(ZOOM_STEP)}
+                        sx={{
+                          color: '#FFFFFF',
+                          p: 0.5,
+                          '&.Mui-disabled': { color: 'rgba(255,255,255,0.3)' },
+                        }}
+                      >
+                        <ZoomIn size={16} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+
+                  <Chip
+                    size="small"
+                    label={`${Math.round(Number(storyForm.mediaZoom || 1) * 100)}%`}
+                    sx={{
+                      height: 20,
+                      fontSize: '0.66rem',
+                      fontWeight: 800,
+                      bgcolor: 'rgba(251,191,36,0.2)',
+                      color: '#FDE68A',
+                    }}
+                  />
+
+                  <Tooltip
+                    title={
+                      storyForm.mediaFit === 'cover'
+                        ? 'Fit Whole Image (No Crop)'
+                        : 'Fill Screen (Cover)'
+                    }
+                  >
+                    <Button
+                      size="small"
+                      onClick={handleStudioToggleFit}
+                      startIcon={
+                        storyForm.mediaFit === 'cover' ? (
+                          <Minimize2 size={12} />
+                        ) : (
+                          <Maximize2 size={12} />
+                        )
+                      }
+                      sx={{
+                        minWidth: 0,
+                        px: 0.9,
+                        py: 0.25,
+                        borderRadius: 99,
+                        fontSize: '0.66rem',
+                        fontWeight: 800,
+                        textTransform: 'none',
+                        bgcolor:
+                          storyForm.mediaFit === 'cover'
+                            ? '#D97706'
+                            : 'rgba(255,255,255,0.14)',
+                        color: '#FFFFFF',
+                        '&:hover': { bgcolor: 'rgba(255,255,255,0.26)' },
+                      }}
+                    >
+                      {storyForm.mediaFit === 'cover' ? 'Fill' : 'Fit'}
+                    </Button>
+                  </Tooltip>
+
+                  {studioFramingModified && (
+                    <Tooltip title="Reset Framing (1x)">
+                      <IconButton
+                        size="small"
+                        onClick={handleStudioResetFraming}
+                        sx={{ color: '#FBBF24', p: 0.45 }}
+                      >
+                        <RotateCcw size={14} />
+                      </IconButton>
+                    </Tooltip>
+                  )}
+                </Stack>
+
+                <Stack direction="row" spacing={0.5} alignItems="center" justifyContent="center" sx={{ mt: 0.1 }}>
+                  <Move size={11} color="rgba(255,255,255,0.65)" />
+                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.68)', fontSize: '0.63rem' }}>
+                    Drag photo to adjust position • Use - / + to zoom
+                  </Typography>
+                </Stack>
+              </Paper>
+            )}
+
             {storyForm.dishName && (
               <Chip
                 size="small"
@@ -2947,7 +3617,6 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                       </IconButton>
                     </Stack>
 
-                    {/* INSTAGRAM-STYLE SONG PART / LINE SCRUBBER */}
                     {storyForm.musicTrackId && storyForm.music?.audioUrl && (
                       <Paper
                         elevation={0}
@@ -2997,7 +3666,6 @@ export default function BannerAndStoriesSection({ onNavigateLink, isAdmin = fals
                           </Button>
                         </Stack>
 
-                        {/* Visual Audio Waveform Bars */}
                         <Box
                           sx={{
                             display: 'flex',
