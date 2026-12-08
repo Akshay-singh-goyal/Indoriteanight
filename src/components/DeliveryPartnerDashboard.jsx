@@ -20,6 +20,7 @@ import {
   Alert,
   Avatar,
   Badge,
+  Tooltip,
 } from '@mui/material';
 import {
   PhoneCall,
@@ -45,12 +46,12 @@ import {
   Copy,
   Lock,
 } from 'lucide-react';
-import { io } from 'socket.io-client';
+import QRCode from 'qrcode';
 import { http, socket as sharedSocket, connectSocket } from '../services/api';
 
 const PARTNER_STORAGE_KEY = 'tapri_delivery_partner_phone_v1';
 const STORE_UPI_STORAGE_KEY = 'tapri_store_upi_id_v1';
-const ADMIN_EMERGENCY_PHONE = '916263615262'; // Apna admin emergency number daalein
+const ADMIN_EMERGENCY_PHONE = '916263615262';
 
 const RIDER_THEME = {
   canvas: '#FDF8F2',
@@ -71,6 +72,22 @@ const ACTIVE_STAGES = [
   'PickedUp',
   'ReachedCustomer',
 ];
+
+function normalizePhone10(value = '') {
+  return String(value || '').replace(/\D/g, '').slice(-10);
+}
+
+function getPartnerId(partner) {
+  return String(partner?._id || partner?.id || '').trim();
+}
+
+function isPartnerOnline(partner) {
+  if (!partner) return false;
+  if (partner.isOnline === true || partner.isOnline === 'true') return true;
+  if (partner.isOnline === false || partner.isOnline === 'false') return false;
+  const raw = String(partner.onlineStatus || partner.status || '').trim().toLowerCase();
+  return raw === 'online';
+}
 
 function getCustomerName(order) {
   return (
@@ -105,7 +122,7 @@ function getCustomerArea(order) {
 
 function isCodOrder(order) {
   const pm = String(order?.paymentMethod || '').trim().toUpperCase();
-  return pm === 'COD' || pm === 'CASH';
+  return pm === 'COD' || pm === 'CASH' || pm === 'CASH ON DELIVERY';
 }
 
 function extractUpiId(rawValue) {
@@ -114,16 +131,8 @@ function extractUpiId(rawValue) {
   return match ? match[0] : '';
 }
 
-function resolveSocketOrigin() {
-  try {
-    const raw = import.meta?.env?.VITE_API_URL || import.meta?.env?.VITE_BACKEND_URL || '';
-    if (raw && /^https?:\/\//i.test(raw)) {
-      return new URL(raw).origin;
-    }
-  } catch {
-    // ignore invalid URL
-  }
-  return window.location.origin;
+function unwrapResponseData(res) {
+  return res?.data?.success !== undefined ? res.data : res?.data || res;
 }
 
 // Built-in Web Audio API Loud Ringing Bell (No external MP3 needed)
@@ -164,9 +173,9 @@ function playAlarmChime(audioCtxRef) {
 
 export default function DeliveryPartnerDashboard() {
   const [partner, setPartner] = useState(null);
-  const [authMode, setAuthMode] = useState('login'); // 'login' | 'register'
-  const [loginPhone, setLoginPhone] = useState(
-    () => localStorage.getItem(PARTNER_STORAGE_KEY) || ''
+  const [authMode, setAuthMode] = useState('login');
+  const [loginPhone, setLoginPhone] = useState(() =>
+    normalizePhone10(localStorage.getItem(PARTNER_STORAGE_KEY) || '')
   );
 
   const [regForm, setRegForm] = useState({
@@ -185,7 +194,7 @@ export default function DeliveryPartnerDashboard() {
   const [activeOrders, setActiveOrders] = useState([]);
   const [historyOrders, setHistoryOrders] = useState([]);
   const [notices, setNotices] = useState([]);
-  const [tabIndex, setTabIndex] = useState(0); // 0: Active Orders, 1: Noticeboard, 2: History
+  const [tabIndex, setTabIndex] = useState(0);
   const [socketConnected, setSocketConnected] = useState(false);
 
   const [storeBusinessName, setStoreBusinessName] = useState('Indori Night Tea');
@@ -196,16 +205,22 @@ export default function DeliveryPartnerDashboard() {
       ''
   );
   const [qrModalOrder, setQrModalOrder] = useState(null);
+  const [qrDataUrl, setQrDataUrl] = useState('');
   const [upiCopied, setUpiCopied] = useState(false);
 
   const [profileOpen, setProfileOpen] = useState(false);
   const [emergencyOpen, setEmergencyOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [statusUpdating, setStatusUpdating] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState('');
   const [bannerAlert, setBannerAlert] = useState('');
+  const [statusNotice, setStatusNotice] = useState('');
 
   const audioCtxRef = useRef(null);
+  const statusUpdatingRef = useRef(false);
 
+  const partnerId = getPartnerId(partner);
+  const onlineNow = isPartnerOnline(partner);
   const hasIncompleteOrders = activeOrders.length > 0;
   const pendingIncomingOrder = activeOrders.find((o) => o.deliveryStage === 'Assigned');
 
@@ -225,7 +240,7 @@ export default function DeliveryPartnerDashboard() {
     (async () => {
       try {
         const res = await http.get('/storefront');
-        const data = res?.data || res;
+        const data = unwrapResponseData(res);
         const cfg = data?.settings || data;
         if (cfg?.businessName) {
           setStoreBusinessName(cfg.businessName);
@@ -239,18 +254,50 @@ export default function DeliveryPartnerDashboard() {
           localStorage.setItem(STORE_UPI_STORAGE_KEY, foundUpi);
         }
       } catch {
-        // fallback to partner/stored UPI if storefront endpoint not available
+        // fallback to partner/stored UPI
       }
     })();
   }, []);
 
-  const loadPartnerDashboard = useCallback(async (partnerId) => {
-    if (!partnerId) return;
+  // Generate local QR code data URL without external service
+  const activeQrUpiId = (merchantUpiId || partner?.upiId || '').trim();
+  const qrUpiUri = qrModalOrder
+    ? `upi://pay?pa=${encodeURIComponent(activeQrUpiId)}&pn=${encodeURIComponent(
+        storeBusinessName
+      )}&am=${encodeURIComponent(Number(qrModalOrder.totalAmount || 0))}&cu=INR&tn=${encodeURIComponent(
+        `Order #${qrModalOrder.orderNumber}`
+      )}`
+    : '';
+
+  useEffect(() => {
+    let active = true;
+    if (!qrModalOrder || !activeQrUpiId || !qrUpiUri) {
+      setQrDataUrl('');
+      return undefined;
+    }
+
+    QRCode.toDataURL(qrUpiUri, { width: 240, margin: 2 })
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrDataUrl('');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [qrModalOrder, activeQrUpiId, qrUpiUri]);
+
+  const loadPartnerDashboard = useCallback(async (pid) => {
+    if (!pid) return;
     try {
-      const res = await http.get(`/delivery-partners/${partnerId}/dashboard`);
-      const data = res?.data?.success ? res.data : res;
-      if (data?.success) {
-        setPartner(data.partner);
+      const res = await http.get(`/delivery-partners/${pid}/dashboard`);
+      const data = unwrapResponseData(res);
+      if (data?.success || data?.partner) {
+        if (!statusUpdatingRef.current && data.partner) {
+          setPartner(data.partner);
+        }
         setActiveOrders(data.activeOrders || []);
         setHistoryOrders(data.historyOrders || []);
         setNotices(data.notices || []);
@@ -262,17 +309,18 @@ export default function DeliveryPartnerDashboard() {
 
   // Auto-login if phone stored in localStorage
   useEffect(() => {
-    const saved = localStorage.getItem(PARTNER_STORAGE_KEY);
-    if (!saved) return;
+    const saved = normalizePhone10(localStorage.getItem(PARTNER_STORAGE_KEY) || '');
+    if (saved.length !== 10) return;
 
     (async () => {
       setLoading(true);
       try {
         const res = await http.get(`/delivery-partners/by-phone/${saved}`);
-        const data = res?.data?.success ? res.data : res;
-        if (data?.success && data.partner) {
-          setPartner(data.partner);
-          await loadPartnerDashboard(data.partner._id);
+        const data = unwrapResponseData(res);
+        const foundPartner = data?.partner || (data?._id ? data : null);
+        if (foundPartner) {
+          setPartner(foundPartner);
+          await loadPartnerDashboard(getPartnerId(foundPartner));
         }
       } catch {
         // stay on login screen if not found
@@ -282,31 +330,19 @@ export default function DeliveryPartnerDashboard() {
     })();
   }, [loadPartnerDashboard]);
 
-  // Real-time Socket.IO connection + instant order assignment without refresh
+  // Real-time shared Socket.IO connection
   useEffect(() => {
-    if (!partner?._id) return;
+    if (!partnerId || !sharedSocket) return undefined;
 
-    const partnerId = String(partner._id);
-    let activeSocket = sharedSocket;
-    let createdLocalSocket = false;
-
-    if (activeSocket) {
-      connectSocket?.();
-      setSocketConnected(Boolean(activeSocket.connected));
-    } else {
-      activeSocket = io(resolveSocketOrigin(), {
-        transports: ['websocket', 'polling'],
-        reconnection: true,
-        reconnectionAttempts: Infinity,
-        reconnectionDelay: 1000,
-      });
-      createdLocalSocket = true;
-    }
+    connectSocket?.();
+    setSocketConnected(Boolean(sharedSocket.connected));
 
     const upsertActiveOrder = (incomingOrder) => {
       if (!incomingOrder?._id) return;
       const stage = incomingOrder.deliveryStage;
-      const assignedToMe = String(incomingOrder.assignedPartnerId) === partnerId;
+      const assignedToMe =
+        String(incomingOrder.assignedPartnerId || incomingOrder.rider?.partnerId || '') ===
+        partnerId;
 
       if (!assignedToMe || !ACTIVE_STAGES.includes(stage)) {
         setActiveOrders((prev) => prev.filter((o) => String(o._id) !== String(incomingOrder._id)));
@@ -334,7 +370,7 @@ export default function DeliveryPartnerDashboard() {
     };
 
     const handleOrderAssigned = (payload) => {
-      if (String(payload?.partnerId) !== partnerId) return;
+      if (String(payload?.partnerId || '') !== partnerId) return;
       if (payload?.order) {
         upsertActiveOrder(payload.order);
       }
@@ -345,7 +381,11 @@ export default function DeliveryPartnerDashboard() {
 
     const handleOrdersUpdated = (updatedOrder) => {
       if (!updatedOrder?._id) return;
-      if (String(updatedOrder.assignedPartnerId) === partnerId) {
+      const assignedToMe =
+        String(updatedOrder.assignedPartnerId || updatedOrder.rider?.partnerId || '') ===
+        partnerId;
+
+      if (assignedToMe) {
         upsertActiveOrder(updatedOrder);
         if (updatedOrder.deliveryStage === 'Assigned') {
           setTabIndex(0);
@@ -365,7 +405,7 @@ export default function DeliveryPartnerDashboard() {
       if (payload?.order) {
         handleOrdersUpdated(payload.order);
       }
-      if (String(payload?.partner?._id) === partnerId) {
+      if (getPartnerId(payload?.partner) === partnerId && !statusUpdatingRef.current) {
         setPartner(payload.partner);
         loadPartnerDashboard(partnerId);
       }
@@ -373,7 +413,7 @@ export default function DeliveryPartnerDashboard() {
 
     const handlePartnersUpdated = (payload) => {
       const updatedPartner = payload?.partner || payload;
-      if (updatedPartner?._id && String(updatedPartner._id) === partnerId) {
+      if (getPartnerId(updatedPartner) === partnerId && !statusUpdatingRef.current) {
         setPartner(updatedPartner);
       }
     };
@@ -382,14 +422,14 @@ export default function DeliveryPartnerDashboard() {
       loadPartnerDashboard(partnerId);
     };
 
-    activeSocket.on('connect', handleConnect);
-    activeSocket.on('disconnect', handleDisconnect);
-    activeSocket.on('delivery:order_assigned', handleOrderAssigned);
-    activeSocket.on('orders:updated', handleOrdersUpdated);
-    activeSocket.on('order:updated', handleOrdersUpdated);
-    activeSocket.on('delivery:stage_updated', handleStageUpdated);
-    activeSocket.on('delivery:partners_updated', handlePartnersUpdated);
-    activeSocket.on('delivery:notices_updated', handleNoticesUpdated);
+    sharedSocket.on('connect', handleConnect);
+    sharedSocket.on('disconnect', handleDisconnect);
+    sharedSocket.on('delivery:order_assigned', handleOrderAssigned);
+    sharedSocket.on('orders:updated', handleOrdersUpdated);
+    sharedSocket.on('order:updated', handleOrdersUpdated);
+    sharedSocket.on('delivery:stage_updated', handleStageUpdated);
+    sharedSocket.on('delivery:partners_updated', handlePartnersUpdated);
+    sharedSocket.on('delivery:notices_updated', handleNoticesUpdated);
 
     const fallbackTimer = setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -399,31 +439,37 @@ export default function DeliveryPartnerDashboard() {
 
     return () => {
       clearInterval(fallbackTimer);
-      activeSocket.off('connect', handleConnect);
-      activeSocket.off('disconnect', handleDisconnect);
-      activeSocket.off('delivery:order_assigned', handleOrderAssigned);
-      activeSocket.off('orders:updated', handleOrdersUpdated);
-      activeSocket.off('order:updated', handleOrdersUpdated);
-      activeSocket.off('delivery:stage_updated', handleStageUpdated);
-      activeSocket.off('delivery:partners_updated', handlePartnersUpdated);
-      activeSocket.off('delivery:notices_updated', handleNoticesUpdated);
-      if (createdLocalSocket) {
-        activeSocket.disconnect();
-      }
+      sharedSocket.off('connect', handleConnect);
+      sharedSocket.off('disconnect', handleDisconnect);
+      sharedSocket.off('delivery:order_assigned', handleOrderAssigned);
+      sharedSocket.off('orders:updated', handleOrdersUpdated);
+      sharedSocket.off('order:updated', handleOrdersUpdated);
+      sharedSocket.off('delivery:stage_updated', handleStageUpdated);
+      sharedSocket.off('delivery:partners_updated', handlePartnersUpdated);
+      sharedSocket.off('delivery:notices_updated', handleNoticesUpdated);
     };
-  }, [partner?._id, loadPartnerDashboard]);
+  }, [partnerId, loadPartnerDashboard]);
 
   const handleLoginSubmit = async (e) => {
     e.preventDefault();
+    const cleanPhone = normalizePhone10(loginPhone);
+    if (cleanPhone.length !== 10) {
+      setBannerAlert('Kripya valid 10-digit mobile number daalein.');
+      return;
+    }
+
     setBannerAlert('');
     setLoading(true);
     try {
-      const res = await http.get(`/delivery-partners/by-phone/${loginPhone}`);
-      const data = res?.data?.success ? res.data : res;
-      if (data?.success && data.partner) {
-        localStorage.setItem(PARTNER_STORAGE_KEY, data.partner.phone);
-        setPartner(data.partner);
-        await loadPartnerDashboard(data.partner._id);
+      const res = await http.get(`/delivery-partners/by-phone/${cleanPhone}`);
+      const data = unwrapResponseData(res);
+      const foundPartner = data?.partner || (data?._id ? data : null);
+      if (foundPartner) {
+        localStorage.setItem(PARTNER_STORAGE_KEY, normalizePhone10(foundPartner.phone || cleanPhone));
+        setPartner(foundPartner);
+        await loadPartnerDashboard(getPartnerId(foundPartner));
+      } else {
+        throw new Error('Partner profile server se nahi mila.');
       }
     } catch (err) {
       setBannerAlert(
@@ -431,7 +477,7 @@ export default function DeliveryPartnerDashboard() {
           err?.message ||
           'Number registered nahi mila. Neeche "New Registration" karein.'
       );
-      setRegForm((p) => ({ ...p, phone: loginPhone }));
+      setRegForm((p) => ({ ...p, phone: cleanPhone }));
       setAuthMode('register');
     } finally {
       setLoading(false);
@@ -440,15 +486,27 @@ export default function DeliveryPartnerDashboard() {
 
   const handleRegisterSubmit = async (e) => {
     e.preventDefault();
+    const cleanPhone = normalizePhone10(regForm.phone);
+    if (cleanPhone.length !== 10) {
+      setBannerAlert('Registration ke liye valid 10-digit mobile number zaroori hai.');
+      return;
+    }
+
     setBannerAlert('');
     setLoading(true);
     try {
-      const res = await http.post('/delivery-partners/register', regForm);
-      const data = res?.data?.success ? res.data : res;
-      if (data?.success && data.partner) {
-        localStorage.setItem(PARTNER_STORAGE_KEY, data.partner.phone);
-        setPartner(data.partner);
-        await loadPartnerDashboard(data.partner._id);
+      const res = await http.post('/delivery-partners/register', {
+        ...regForm,
+        phone: cleanPhone,
+      });
+      const data = unwrapResponseData(res);
+      const createdPartner = data?.partner || (data?._id ? data : null);
+      if (createdPartner) {
+        localStorage.setItem(PARTNER_STORAGE_KEY, normalizePhone10(createdPartner.phone || cleanPhone));
+        setPartner(createdPartner);
+        await loadPartnerDashboard(getPartnerId(createdPartner));
+      } else {
+        throw new Error('Registration complete nahi ho paayi.');
       }
     } catch (err) {
       setBannerAlert(
@@ -460,7 +518,7 @@ export default function DeliveryPartnerDashboard() {
   };
 
   const handleToggleOnline = async (checked) => {
-    if (!partner?._id) return;
+    if (!partnerId || statusUpdatingRef.current) return;
 
     // Rule: Jab tak saare active orders complete na ho jayein, rider offline nahi ja sakta
     if (!checked && activeOrders.length > 0) {
@@ -471,43 +529,95 @@ export default function DeliveryPartnerDashboard() {
     }
 
     setBannerAlert('');
-    // Unlock browser audio on user gesture so incoming bell works reliably
+    setStatusNotice('');
+    statusUpdatingRef.current = true;
+    setStatusUpdating(true);
     playAlarmChime(audioCtxRef);
 
+    const payload = {
+      isOnline: Boolean(checked),
+      onlineStatus: checked ? 'Online' : 'Offline',
+    };
+
     try {
-      const res = await http.patch(`/delivery-partners/${partner._id}/status`, {
-        isOnline: checked,
-      });
-      const data = res?.data?.success ? res.data : res;
-      if (data?.success && data.partner) {
-        setPartner(data.partner);
-        if (checked) {
-          await loadPartnerDashboard(data.partner._id);
+      let res;
+      try {
+        res = await http.patch(`/delivery-partners/${partnerId}/status`, payload);
+      } catch (primaryErr) {
+        if (String(primaryErr?.message || '').includes('404')) {
+          res = await http.patch(`/erp/delivery-partners/${partnerId}/status`, payload);
+        } else {
+          throw primaryErr;
         }
+      }
+
+      const data = unwrapResponseData(res);
+      const updatedPartner =
+        data?.partner ||
+        data?.data?.partner ||
+        (data?._id || data?.id ? data : null);
+
+      if (data?.success === false) {
+        throw new Error(data?.message || 'Status update reject ho gaya.');
+      }
+
+      if (updatedPartner) {
+        setPartner((prev) => ({
+          ...(prev || {}),
+          ...updatedPartner,
+          isOnline:
+            updatedPartner.isOnline !== undefined
+              ? isPartnerOnline(updatedPartner)
+              : Boolean(checked),
+        }));
+      } else {
+        setPartner((prev) =>
+          prev
+            ? {
+                ...prev,
+                isOnline: Boolean(checked),
+                onlineStatus: checked ? 'Online' : 'Offline',
+              }
+            : prev
+        );
+      }
+
+      setStatusNotice(
+        checked
+          ? 'Ab aap ONLINE hain — naye orders receive karne ke liye ready!'
+          : 'Ab aap OFFLINE hain.'
+      );
+
+      if (checked) {
+        await loadPartnerDashboard(partnerId);
       }
     } catch (err) {
       setBannerAlert(
         err?.response?.data?.message || err?.message || 'Status update nahi ho paaya.'
       );
+    } finally {
+      statusUpdatingRef.current = false;
+      setStatusUpdating(false);
     }
   };
 
   const handleStageUpdate = async (orderId, nextStage, extraBody = {}) => {
-    if (!partner?._id) return;
+    if (!partnerId) return;
     setActionLoadingId(orderId);
     setBannerAlert('');
     try {
       const res = await http.patch(
-        `/delivery-partners/${partner._id}/orders/${orderId}/stage`,
+        `/delivery-partners/${partnerId}/orders/${orderId}/stage`,
         { stage: nextStage, ...extraBody }
       );
-      const data = res?.data?.success ? res.data : res;
-      if (data?.success) {
-        if (nextStage === 'Delivered') {
-          setQrModalOrder(null);
-        }
-        await loadPartnerDashboard(partner._id);
+      const data = unwrapResponseData(res);
+      if (data?.success === false) {
+        throw new Error(data?.message || 'Order status update fail hua.');
       }
+      if (nextStage === 'Delivered') {
+        setQrModalOrder(null);
+      }
+      await loadPartnerDashboard(partnerId);
     } catch (err) {
       setBannerAlert(
         err?.response?.data?.message || err?.message || 'Order status update fail hua.'
@@ -517,11 +627,10 @@ export default function DeliveryPartnerDashboard() {
     }
   };
 
-  // Opens WhatsApp directly with pre-filled live location request message for customer
   const handleRequestCustomerLocationWhatsApp = (order) => {
     const custPhone = getCustomerPhone(order);
     const custName = getCustomerName(order);
-    const digits = String(custPhone).replace(/\D/g, '').slice(-10);
+    const digits = normalizePhone10(custPhone);
     if (digits.length !== 10) {
       setBannerAlert('Customer ka valid 10-digit WhatsApp number available nahi hai.');
       return;
@@ -549,21 +658,6 @@ export default function DeliveryPartnerDashboard() {
     setActiveOrders([]);
     setHistoryOrders([]);
   };
-
-  const activeQrUpiId = (merchantUpiId || partner?.upiId || '').trim();
-  const qrUpiUri = qrModalOrder
-    ? `upi://pay?pa=${encodeURIComponent(activeQrUpiId)}&pn=${encodeURIComponent(
-        storeBusinessName
-      )}&am=${encodeURIComponent(Number(qrModalOrder.totalAmount || 0))}&cu=INR&tn=${encodeURIComponent(
-        `Order #${qrModalOrder.orderNumber}`
-      )}`
-    : '';
-  const qrImageUrl =
-    qrModalOrder && activeQrUpiId
-      ? `https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=${encodeURIComponent(
-          qrUpiUri
-        )}`
-      : '';
 
   // ==================== REGISTRATION / LOGIN SCREEN ====================
   if (!partner) {
@@ -648,7 +742,7 @@ export default function DeliveryPartnerDashboard() {
                   size="small"
                   label="Registered 10-Digit Mobile Number"
                   value={loginPhone}
-                  onChange={(e) => setLoginPhone(e.target.value)}
+                  onChange={(e) => setLoginPhone(normalizePhone10(e.target.value))}
                 />
                 <Button
                   type="submit"
@@ -682,7 +776,9 @@ export default function DeliveryPartnerDashboard() {
                   size="small"
                   label="10-Digit Mobile Number (WhatsApp)"
                   value={regForm.phone}
-                  onChange={(e) => setRegForm((p) => ({ ...p, phone: e.target.value }))}
+                  onChange={(e) =>
+                    setRegForm((p) => ({ ...p, phone: normalizePhone10(e.target.value) }))
+                  }
                 />
                 <Stack direction="row" spacing={1}>
                   <TextField
@@ -827,8 +923,8 @@ export default function DeliveryPartnerDashboard() {
                   px: 1.25,
                   py: 0.25,
                   borderRadius: 99,
-                  bgcolor: partner.isOnline ? '#DCFCE7' : '#FEE2E2',
-                  border: `1px solid ${partner.isOnline ? '#86EFAC' : '#FCA5A5'}`,
+                  bgcolor: onlineNow ? '#DCFCE7' : '#FEE2E2',
+                  border: `1px solid ${onlineNow ? '#86EFAC' : '#FCA5A5'}`,
                 }}
               >
                 <FormControlLabel
@@ -837,7 +933,8 @@ export default function DeliveryPartnerDashboard() {
                     <Switch
                       size="small"
                       color="success"
-                      checked={Boolean(partner.isOnline)}
+                      disabled={statusUpdating}
+                      checked={onlineNow}
                       onChange={(e) => handleToggleOnline(e.target.checked)}
                     />
                   }
@@ -846,12 +943,16 @@ export default function DeliveryPartnerDashboard() {
                       <Typography
                         variant="caption"
                         fontWeight={800}
-                        sx={{ color: partner.isOnline ? '#166534' : '#991B1B' }}
+                        sx={{ color: onlineNow ? '#166534' : '#991B1B' }}
                       >
-                        {partner.isOnline ? 'ONLINE' : 'OFFLINE'}
+                        {statusUpdating ? 'UPDATING...' : onlineNow ? 'ONLINE' : 'OFFLINE'}
                       </Typography>
-                      {partner.isOnline && hasIncompleteOrders && (
-                        <Lock size={12} color="#166534" title="Active orders complete karne tak locked" />
+                      {onlineNow && hasIncompleteOrders && (
+                        <Tooltip title="Active orders complete karne tak locked">
+                          <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center' }}>
+                            <Lock size={12} color="#166534" />
+                          </Box>
+                        </Tooltip>
                       )}
                     </Stack>
                   }
@@ -955,18 +1056,28 @@ export default function DeliveryPartnerDashboard() {
           </Paper>
         )}
 
-        {!partner.isOnline && (
+        {!onlineNow && (
           <Alert severity="info" sx={{ mb: 2, borderRadius: 2.5 }}>
             Aap abhi <strong>OFFLINE</strong> hain. Naye orders receive karne ke liye upar se{' '}
             <strong>ONLINE</strong> switch on karein.
           </Alert>
         )}
 
-        {partner.isOnline && hasIncompleteOrders && (
+        {onlineNow && hasIncompleteOrders && (
           <Alert severity="warning" icon={<Lock size={18} />} sx={{ mb: 2, borderRadius: 2.5 }}>
             <strong>Offline Lock Active:</strong> Aapke paas abhi{' '}
             <strong>{activeOrders.length}</strong> active order hai. Jab tak saare orders complete
             nahi ho jaate, aap OFFLINE nahi ja sakte.
+          </Alert>
+        )}
+
+        {statusNotice && (
+          <Alert
+            severity="success"
+            sx={{ mb: 2, borderRadius: 2.5 }}
+            onClose={() => setStatusNotice('')}
+          >
+            {statusNotice}
           </Alert>
         )}
 
@@ -1072,7 +1183,6 @@ export default function DeliveryPartnerDashboard() {
                       }`,
                     }}
                   >
-                    {/* Top Row: Order # + Payout Highlight */}
                     <Stack
                       direction={{ xs: 'column', sm: 'row' }}
                       justifyContent="space-between"
@@ -1096,7 +1206,6 @@ export default function DeliveryPartnerDashboard() {
                         />
                       </Stack>
 
-                      {/* Delivery Partner Payout Badge */}
                       <Chip
                         icon={<IndianRupee size={14} />}
                         label={`Your Delivery Earning: ₹${order.riderPayout || 30}`}
@@ -1111,7 +1220,6 @@ export default function DeliveryPartnerDashboard() {
 
                     <Divider sx={{ borderColor: RIDER_THEME.border, mb: 1.5 }} />
 
-                    {/* Customer Details + Direct Call + WhatsApp Location Button */}
                     <Paper
                       elevation={0}
                       sx={{
@@ -1190,7 +1298,6 @@ export default function DeliveryPartnerDashboard() {
                       </Stack>
                     </Paper>
 
-                    {/* Order Items & COD Payment Collection Options (QR Code / Cash) */}
                     <Box sx={{ mb: 2 }}>
                       <Typography
                         variant="subtitle2"
@@ -1275,7 +1382,6 @@ export default function DeliveryPartnerDashboard() {
                       )}
                     </Box>
 
-                    {/* Step-by-Step Delivery Action Buttons (Synced with Customer & Admin) */}
                     <Box>
                       <Typography
                         variant="caption"
@@ -1418,7 +1524,7 @@ export default function DeliveryPartnerDashboard() {
           </Stack>
         )}
 
-        {/* TAB 1: NOTICEBOARD (OFFERS & INCENTIVES) */}
+        {/* TAB 1: NOTICEBOARD */}
         {tabIndex === 1 && (
           <Stack spacing={1.5}>
             {notices.length === 0 ? (
@@ -1485,7 +1591,7 @@ export default function DeliveryPartnerDashboard() {
           </Stack>
         )}
 
-        {/* TAB 2: TOTAL ORDER HISTORY */}
+        {/* TAB 2: ORDER HISTORY */}
         {tabIndex === 2 && (
           <Stack spacing={1.5}>
             {historyOrders.length === 0 ? (
@@ -1562,7 +1668,7 @@ export default function DeliveryPartnerDashboard() {
                 }}
               />
 
-              {qrImageUrl ? (
+              {qrDataUrl ? (
                 <Paper
                   variant="outlined"
                   sx={{
@@ -1575,11 +1681,14 @@ export default function DeliveryPartnerDashboard() {
                 >
                   <Box
                     component="img"
-                    src={qrImageUrl}
+                    src={qrDataUrl}
                     alt="UPI Payment QR Code"
                     sx={{ width: 220, height: 220, display: 'block', mx: 'auto' }}
                   />
-                  <Typography variant="caption" sx={{ color: RIDER_THEME.inkMuted, mt: 0.75, display: 'block' }}>
+                  <Typography
+                    variant="caption"
+                    sx={{ color: RIDER_THEME.inkMuted, mt: 0.75, display: 'block' }}
+                  >
                     GPay / PhonePe / Paytm se scan karein
                   </Typography>
                 </Paper>
