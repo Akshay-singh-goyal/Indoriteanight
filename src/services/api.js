@@ -1,8 +1,10 @@
 import axios from 'axios';
 import { io } from 'socket.io-client';
 
-const LIVE_BACKEND_ORIGIN = 'https://indoriteanight-backend-1.onrender.com'; // Apna live backend URL dalein
+const LIVE_BACKEND_ORIGIN = 'https://indoriteanight-backend-1.onrender.com';
 const LOCAL_BACKEND_ORIGIN = 'http://localhost:5000';
+
+const normalizePhone = (phone = '') => String(phone || '').replace(/\D/g, '').slice(-10);
 
 function resolveBackendOrigin() {
   const envSocketUrl = import.meta?.env?.VITE_SOCKET_URL?.trim();
@@ -26,9 +28,12 @@ function resolveBackendOrigin() {
 }
 
 const BACKEND_ORIGIN = resolveBackendOrigin();
-const API_BASE =
-  import.meta?.env?.VITE_API_URL?.trim()?.replace(/\/+$/, '') ||
-  `${BACKEND_ORIGIN}/api`;
+const rawEnvApiUrl = import.meta?.env?.VITE_API_URL?.trim()?.replace(/\/+$/, '');
+const API_BASE = rawEnvApiUrl
+  ? rawEnvApiUrl.endsWith('/api')
+    ? rawEnvApiUrl
+    : `${rawEnvApiUrl}/api`
+  : `${BACKEND_ORIGIN}/api`;
 const SOCKET_URL = BACKEND_ORIGIN;
 
 const TOKEN_KEY = 'ck_erp_token';
@@ -105,7 +110,6 @@ export const socket = io(SOCKET_URL, {
   timeout: 10000,
 });
 
-// Compatibility export in case any component imports { Socket }
 export { socket as Socket };
 
 let socketListenersAttached = false;
@@ -126,6 +130,106 @@ export function connectSocket(token = getToken()) {
   if (!socket.connected) {
     socket.connect();
   }
+}
+
+export function joinOrderRoom({ phone, orderId, orderNumber } = {}) {
+  const cleanPhone = normalizePhone(phone);
+  if (!socket.connected && typeof socket.connect === 'function') {
+    connectSocket();
+  }
+  if (cleanPhone.length === 10) {
+    socket.emit('order:join_customer', { phone: cleanPhone });
+  }
+  if (orderId) {
+    socket.emit('order:join', { orderId: String(orderId) });
+  }
+  if (orderNumber) {
+    socket.emit('order:subscribe', { orderNumber: String(orderNumber) });
+  }
+}
+
+function normalizeOrderPayload(raw = {}) {
+  const cleanPhone = normalizePhone(
+    raw.customerPhone || raw.customer?.phone || raw.customerSnapshot?.phone || ''
+  );
+  const cleanName = String(
+    raw.customerName || raw.customer?.name || raw.customerSnapshot?.name || ''
+  ).trim();
+  const cleanAddress = String(
+    raw.address || raw.customer?.address || raw.customerSnapshot?.address || ''
+  ).trim();
+  const cleanArea = String(
+    raw.area || raw.customer?.area || raw.customerSnapshot?.area || 'Indore'
+  ).trim();
+
+  const items = Array.isArray(raw.items)
+    ? raw.items
+        .map((item) => ({
+          productId: String(
+            item?.productId?._id || item?.productId || item?._id || item?.id || ''
+          ).trim(),
+          name: String(item?.name || '').trim(),
+          qty: Math.max(1, Math.floor(Number(item?.qty ?? item?.quantity ?? 1) || 1)),
+          price: Math.max(0, Number(item?.price ?? item?.unitPrice) || 0),
+          variant: String(item?.variant || '').trim(),
+          addOns: Array.isArray(item?.addOns) ? item.addOns : [],
+          note: String(item?.note ?? item?.notes ?? '').trim(),
+        }))
+        .filter((item) => item.name.length > 0)
+    : [];
+
+  const computedSubtotal =
+    raw.subtotal !== undefined && raw.subtotal !== null && Number(raw.subtotal) > 0
+      ? Number(raw.subtotal)
+      : items.reduce((sum, item) => sum + item.price * item.qty, 0);
+
+  const isScheduled = Boolean(raw.isScheduled && raw.scheduledFor);
+  const parsedSchedule = isScheduled ? new Date(raw.scheduledFor) : null;
+  const validScheduledFor =
+    parsedSchedule && !Number.isNaN(parsedSchedule.getTime())
+      ? parsedSchedule.toISOString()
+      : null;
+
+  const payload = {
+    ...raw,
+    customerName: cleanName,
+    customerPhone: cleanPhone,
+    address: cleanAddress,
+    area: cleanArea,
+    customer: {
+      ...(raw.customer || {}),
+      name: cleanName,
+      phone: cleanPhone,
+      address: cleanAddress,
+      area: cleanArea,
+    },
+    items,
+    subtotal: computedSubtotal,
+    paymentMethod: String(raw.paymentMethod || 'UPI').trim(),
+    isScheduled: Boolean(validScheduledFor),
+    scheduledFor: validScheduledFor,
+  };
+
+  if (raw.deliveryFee !== undefined && raw.deliveryFee !== null) {
+    payload.deliveryFee = Math.max(0, Number(raw.deliveryFee) || 0);
+  }
+  if (raw.taxAmount !== undefined && raw.taxAmount !== null) {
+    payload.taxAmount = Math.max(0, Number(raw.taxAmount) || 0);
+  }
+  if (raw.discount !== undefined || raw.discountAmount !== undefined) {
+    const cleanDiscount = Math.max(0, Number(raw.discount ?? raw.discountAmount) || 0);
+    payload.discount = cleanDiscount;
+    payload.discountAmount = cleanDiscount;
+  }
+  if (
+    raw.totalAmount !== undefined &&
+    raw.totalAmount !== null &&
+    !Number.isNaN(Number(raw.totalAmount))
+  ) {
+    payload.totalAmount = Math.max(0, Number(raw.totalAmount));
+  }
+
+  return payload;
 }
 
 export const erpApi = {
@@ -187,14 +291,18 @@ export const erpApi = {
   getOrders(params = {}) {
     return http.get('/orders', { params });
   },
+  getCustomerOrders(phone) {
+    const cleanPhone = normalizePhone(phone);
+    return http.get(`/orders/customer/${encodeURIComponent(cleanPhone)}`);
+  },
   getMyOrders() {
     return http.get('/my-orders');
   },
   quoteOrder(payload) {
-    return http.post('/orders/quote', payload);
+    return http.post('/orders/quote', normalizeOrderPayload(payload));
   },
   createOrder(payload) {
-    return http.post('/orders', payload);
+    return http.post('/orders', normalizeOrderPayload(payload));
   },
   verifyOrderPayment(orderId, payload) {
     return http.post(`/orders/${orderId}/verify-payment`, payload);

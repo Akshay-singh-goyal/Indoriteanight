@@ -16,6 +16,7 @@ import {
   Settings as SettingsIcon,
   NightsStay as NightOpsIcon,
   SupportAgent as MessageSquare,
+  Schedule as StoreTimingsIcon,
 } from '@mui/icons-material';
 
 export const DRAWER_WIDTH = 264;
@@ -63,6 +64,7 @@ export const ROLE_ALLOWED_TABS = {
     'customers',
     'delivery',
     'coupons',
+    'store_settings',
     'notifications',
   ],
   'Kitchen Manager': [
@@ -72,6 +74,7 @@ export const ROLE_ALLOWED_TABS = {
     'menu',
     'inventory',
     'night_ops',
+    'store_settings',
     'notifications',
   ],
   Chef: ['kds', 'menu', 'inventory', 'notifications'],
@@ -86,6 +89,7 @@ export const NAV_ITEMS = [
   { id: 'menu', label: 'Menu Management', icon: MenuIcon },
   { id: 'inventory', label: 'Inventory & Recipes', icon: InventoryIcon },
   { id: 'night_ops', label: 'Night Operations', icon: NightOpsIcon },
+  { id: 'store_settings', label: 'Admin Store Settings', icon: StoreTimingsIcon },
   { id: 'customers', label: 'Customers (CRM)', icon: CustomersIcon },
   { id: 'delivery', label: 'Delivery Management', icon: DeliveryIcon },
   { id: 'staff', label: 'Staff & RBAC', icon: StaffIcon },

@@ -23,6 +23,7 @@ import {
   Close,
   WhatsApp,
   Payment,
+  LocalShipping,
 } from '@mui/icons-material';
 
 const CHAI_MODAL_THEME = {
@@ -33,13 +34,14 @@ const CHAI_MODAL_THEME = {
   primary: '#9A3412',
   primaryHover: '#7C2D12',
   secondary: '#D97706',
+  secondaryHover: '#B45309',
   ink: '#29150A',
   inkMuted: '#6F4E37',
 };
 
 export function buildUpiPayUri({
   upiId,
-  payeeName = 'Kulhad & Masala Chai',
+  payeeName = 'Indori Tea Night',
   amount = 0,
   orderNumber = '',
 }) {
@@ -49,10 +51,10 @@ export function buildUpiPayUri({
 
   const params = new URLSearchParams({
     pa: cleanUpi,
-    pn: String(payeeName || 'Chai House').trim().slice(0, 50),
+    pn: String(payeeName || 'Indori Tea Night').trim().slice(0, 50),
     am: String(cleanAmount),
     cu: 'INR',
-    tn: orderNumber ? `Order ${orderNumber}` : 'Chai & Food Order',
+    tn: orderNumber ? `Order ${orderNumber}` : 'Indori Tea Night Order',
   });
 
   return `upi://pay?${params.toString()}`;
@@ -61,9 +63,11 @@ export function buildUpiPayUri({
 export default function DirectUpiPaymentModal({
   open,
   onClose,
+  onPayLaterCod,
   order,
+  amount: propAmount,
   upiId = '',
-  payeeName = 'Kulhad & Masala Chai',
+  payeeName = 'Indori Tea Night',
   whatsappUrl = '',
   onConfirmPaid,
   submitting = false,
@@ -75,7 +79,7 @@ export default function DirectUpiPaymentModal({
 
   const resolvedUpiId =
     String(upiId || import.meta.env.VITE_DIRECT_UPI_ID || '').trim() || 'merchant@upi';
-  const amount = Number(order?.totalAmount || 0);
+  const amount = Number(order?.totalAmount ?? propAmount ?? 0);
   const orderNumber = order?.orderNumber || '';
 
   const upiUri = useMemo(
@@ -128,7 +132,7 @@ export default function DirectUpiPaymentModal({
       setCopiedField(key);
       setTimeout(() => setCopiedField(''), 2000);
     } catch {
-      // ignore clipboard errors
+      // Ignore clipboard permission errors
     }
   };
 
@@ -140,10 +144,19 @@ export default function DirectUpiPaymentModal({
     });
   };
 
+  const handlePayLaterClick = async () => {
+    if (submitting) return;
+    if (typeof onPayLaterCod === 'function') {
+      await onPayLaterCod(order);
+      return;
+    }
+    onClose?.();
+  };
+
   return (
     <Dialog
       open={open}
-      onClose={submitting ? undefined : onClose}
+      onClose={submitting ? undefined : handlePayLaterClick}
       maxWidth="xs"
       fullWidth
       PaperProps={{
@@ -153,6 +166,7 @@ export default function DirectUpiPaymentModal({
           bgcolor: CHAI_MODAL_THEME.bgCanvas,
           color: CHAI_MODAL_THEME.ink,
           border: `1px solid ${CHAI_MODAL_THEME.border}`,
+          overflow: 'hidden',
         },
       }}
     >
@@ -160,50 +174,75 @@ export default function DirectUpiPaymentModal({
         sx={{
           display: 'flex',
           justifyContent: 'space-between',
-          alignItems: 'center',
-          pb: 1.5,
+          alignItems: 'flex-start',
+          py: 1.75,
+          px: 2.25,
           background: `linear-gradient(135deg, ${CHAI_MODAL_THEME.surfaceWarm} 0%, ${CHAI_MODAL_THEME.bgCanvas} 100%)`,
         }}
       >
         <Box>
           <Stack direction="row" spacing={0.75} alignItems="center">
             <Payment sx={{ color: CHAI_MODAL_THEME.primary }} fontSize="small" />
-            <Typography variant="h6" fontWeight={800} sx={{ color: CHAI_MODAL_THEME.ink }}>
+            <Typography variant="h6" fontWeight={800} sx={{ color: CHAI_MODAL_THEME.ink, lineHeight: 1.2 }}>
               Direct UPI Payment
             </Typography>
           </Stack>
-          <Typography variant="caption" sx={{ color: CHAI_MODAL_THEME.inkMuted, fontWeight: 600 }}>
-            Order #{orderNumber} • Payable:{' '}
-            <strong style={{ color: CHAI_MODAL_THEME.primary }}>₹{amount}</strong>
-          </Typography>
+          <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 0.6 }} flexWrap="wrap" useFlexGap>
+            {orderNumber && (
+              <Chip
+                size="small"
+                label={`#${orderNumber}`}
+                sx={{
+                  height: 22,
+                  fontSize: '0.72rem',
+                  fontWeight: 800,
+                  bgcolor: CHAI_MODAL_THEME.surface,
+                  color: CHAI_MODAL_THEME.inkMuted,
+                  border: `1px solid ${CHAI_MODAL_THEME.border}`,
+                }}
+              />
+            )}
+            <Typography variant="body2" sx={{ color: CHAI_MODAL_THEME.inkMuted, fontWeight: 700 }}>
+              Payable:{' '}
+              <Box component="span" sx={{ color: CHAI_MODAL_THEME.primary, fontWeight: 900 }}>
+                ₹{amount}
+              </Box>
+            </Typography>
+          </Stack>
         </Box>
-        <IconButton size="small" onClick={onClose} disabled={submitting}>
-          <Close />
+
+        <IconButton
+          size="small"
+          onClick={handlePayLaterClick}
+          disabled={submitting}
+          aria-label="Close and switch to COD"
+          sx={{ color: CHAI_MODAL_THEME.inkMuted }}
+        >
+          <Close fontSize="small" />
         </IconButton>
       </DialogTitle>
 
-      <DialogContent dividers sx={{ borderColor: CHAI_MODAL_THEME.border }}>
-        <Stack spacing={2}>
+      <DialogContent dividers sx={{ borderColor: CHAI_MODAL_THEME.border, px: 2.25, py: 2 }}>
+        <Stack spacing={1.75}>
           <Alert
             severity="info"
             sx={{
               borderRadius: 2.5,
-              fontSize: '0.8rem',
+              fontSize: '0.78rem',
+              py: 0.75,
               bgcolor: CHAI_MODAL_THEME.surfaceWarm,
               color: CHAI_MODAL_THEME.ink,
               border: `1px solid ${CHAI_MODAL_THEME.border}`,
               '& .MuiAlert-icon': { color: CHAI_MODAL_THEME.secondary },
             }}
           >
-            Mobile par <strong>Open UPI App</strong> tap karein (PhonePe / GPay / Paytm) ya neeche
-            diya <strong>QR Code</strong> scan karein. Pay karne ke baad{' '}
-            <strong>I Have Paid</strong> dabayein.
+            UPI app se pay karein ya QR scan karein, phir <strong>I Have Paid</strong> dabayein. Baad mein pay karna ho toh <strong>Pay Later (COD)</strong> chunein.
           </Alert>
 
           {/* Payee UPI ID Card */}
           <Box
             sx={{
-              p: 1.5,
+              p: 1.4,
               borderRadius: 2.5,
               bgcolor: CHAI_MODAL_THEME.surface,
               border: `1px solid ${CHAI_MODAL_THEME.border}`,
@@ -214,8 +253,8 @@ export default function DirectUpiPaymentModal({
             }}
           >
             <Box sx={{ minWidth: 0 }}>
-              <Typography variant="caption" sx={{ color: CHAI_MODAL_THEME.inkMuted }} display="block">
-                Payee UPI ID ({payeeName})
+              <Typography variant="caption" sx={{ color: CHAI_MODAL_THEME.inkMuted, fontWeight: 600 }} display="block">
+                Payee UPI ID • {payeeName}
               </Typography>
               <Typography variant="subtitle2" fontWeight={800} noWrap sx={{ color: CHAI_MODAL_THEME.ink }}>
                 {resolvedUpiId}
@@ -230,7 +269,7 @@ export default function DirectUpiPaymentModal({
                   <ContentCopy fontSize="small" />
                 )
               }
-              label={copiedField === 'upi' ? 'Copied' : 'Copy UPI'}
+              label={copiedField === 'upi' ? 'Copied' : 'Copy'}
               clickable
               onClick={() => handleCopy(resolvedUpiId, 'upi')}
               sx={{
@@ -244,7 +283,7 @@ export default function DirectUpiPaymentModal({
 
           {/* Direct UPI Intent Action */}
           {upiUri && (
-            <Stack spacing={0.75}>
+            <Stack spacing={0.5}>
               <Button
                 fullWidth
                 variant="contained"
@@ -255,7 +294,7 @@ export default function DirectUpiPaymentModal({
                 sx={{
                   borderRadius: 2.5,
                   fontWeight: 800,
-                  minHeight: 46,
+                  minHeight: 44,
                   bgcolor: CHAI_MODAL_THEME.primary,
                   color: '#FFFDF9',
                   boxShadow: '0 6px 14px rgba(154, 52, 18, 0.2)',
@@ -277,9 +316,9 @@ export default function DirectUpiPaymentModal({
                   )
                 }
                 onClick={() => handleCopy(upiUri, 'link')}
-                sx={{ fontWeight: 700, color: CHAI_MODAL_THEME.inkMuted }}
+                sx={{ fontWeight: 700, color: CHAI_MODAL_THEME.inkMuted, fontSize: '0.75rem' }}
               >
-                {copiedField === 'link' ? 'UPI Payment Link Copied' : 'Copy UPI Intent Link'}
+                {copiedField === 'link' ? 'UPI Intent Link Copied' : 'Copy UPI Intent Link'}
               </Button>
             </Stack>
           )}
@@ -288,7 +327,7 @@ export default function DirectUpiPaymentModal({
           {qrDataUrl && (
             <Box
               sx={{
-                p: 2,
+                p: 1.75,
                 borderRadius: 2.5,
                 bgcolor: CHAI_MODAL_THEME.surface,
                 border: `1px solid ${CHAI_MODAL_THEME.border}`,
@@ -304,11 +343,11 @@ export default function DirectUpiPaymentModal({
               <Box
                 component="img"
                 src={qrDataUrl}
-                alt={`UPI QR Code for Order ${orderNumber}`}
+                alt={`UPI QR Code for Order ${orderNumber || amount}`}
                 sx={{
-                  width: 190,
-                  height: 190,
-                  borderRadius: 2.5,
+                  width: 176,
+                  height: 176,
+                  borderRadius: 2,
                   border: `1px solid ${CHAI_MODAL_THEME.border}`,
                   display: 'inline-block',
                 }}
@@ -316,46 +355,49 @@ export default function DirectUpiPaymentModal({
               <Typography
                 variant="caption"
                 display="block"
-                sx={{ mt: 0.75, color: CHAI_MODAL_THEME.inkMuted }}
+                sx={{ mt: 0.6, color: CHAI_MODAL_THEME.inkMuted }}
               >
-                PhonePe, Google Pay, Paytm ya kisi bhi UPI scanner se scan karein
+                PhonePe, GPay, Paytm ya kisi bhi UPI app se scan karein
               </Typography>
             </Box>
           )}
 
           <Divider sx={{ borderColor: CHAI_MODAL_THEME.border }} />
 
-          <TextField
-            size="small"
-            fullWidth
-            label="Your UPI ID (Optional)"
-            placeholder="e.g. name@okaxis or 98xxxxxxx@ybl"
-            value={customerUpiId}
-            onChange={(e) => setCustomerUpiId(e.target.value)}
-            sx={{
-              '& .MuiOutlinedInput-root': {
-                bgcolor: CHAI_MODAL_THEME.surface,
-                borderRadius: 2,
-                '&.Mui-focused fieldset': { borderColor: CHAI_MODAL_THEME.primary },
-              },
-            }}
-          />
+          {/* Optional Payment Proof Fields */}
+          <Stack spacing={1.25}>
+            <TextField
+              size="small"
+              fullWidth
+              label="Your UPI ID (Optional)"
+              placeholder="e.g. name@okaxis or 98xxxxxxx@ybl"
+              value={customerUpiId}
+              onChange={(e) => setCustomerUpiId(e.target.value)}
+              sx={{
+                '& .MuiOutlinedInput-root': {
+                  bgcolor: CHAI_MODAL_THEME.surface,
+                  borderRadius: 2,
+                  '&.Mui-focused fieldset': { borderColor: CHAI_MODAL_THEME.primary },
+                },
+              }}
+            />
 
-          <TextField
-            size="small"
-            fullWidth
-            label="UTR / UPI Reference No. (Optional)"
-            placeholder="e.g. 434198765432"
-            value={paymentRef}
-            onChange={(e) => setPaymentRef(e.target.value)}
-            sx={{
-              '& .MuiOutlinedInput-root': {
-                bgcolor: CHAI_MODAL_THEME.surface,
-                borderRadius: 2,
-                '&.Mui-focused fieldset': { borderColor: CHAI_MODAL_THEME.primary },
-              },
-            }}
-          />
+            <TextField
+              size="small"
+              fullWidth
+              label="UTR / UPI Reference No. (Optional)"
+              placeholder="e.g. 434198765432"
+              value={paymentRef}
+              onChange={(e) => setPaymentRef(e.target.value)}
+              sx={{
+                '& .MuiOutlinedInput-root': {
+                  bgcolor: CHAI_MODAL_THEME.surface,
+                  borderRadius: 2,
+                  '&.Mui-focused fieldset': { borderColor: CHAI_MODAL_THEME.primary },
+                },
+              }}
+            />
+          </Stack>
 
           {whatsappUrl && (
             <Button
@@ -369,20 +411,42 @@ export default function DirectUpiPaymentModal({
               startIcon={<WhatsApp />}
               sx={{ borderRadius: 2.5, fontWeight: 700, bgcolor: CHAI_MODAL_THEME.surface }}
             >
-              Share Bill &amp; Payment Info on WhatsApp
+              Share Order on WhatsApp
             </Button>
           )}
         </Stack>
       </DialogContent>
 
-      <DialogActions sx={{ p: 2, bgcolor: CHAI_MODAL_THEME.surfaceWarm }}>
+      <DialogActions
+        sx={{
+          px: 2.25,
+          py: 1.5,
+          bgcolor: CHAI_MODAL_THEME.surfaceWarm,
+          gap: 1,
+          justifyContent: 'space-between',
+        }}
+      >
         <Button
-          onClick={onClose}
+          variant="outlined"
+          onClick={handlePayLaterClick}
           disabled={submitting}
-          sx={{ color: CHAI_MODAL_THEME.inkMuted, fontWeight: 700 }}
+          startIcon={<LocalShipping fontSize="small" />}
+          sx={{
+            color: CHAI_MODAL_THEME.ink,
+            borderColor: CHAI_MODAL_THEME.border,
+            bgcolor: CHAI_MODAL_THEME.surface,
+            fontWeight: 800,
+            borderRadius: 2,
+            textTransform: 'none',
+            '&:hover': {
+              borderColor: CHAI_MODAL_THEME.primary,
+              bgcolor: '#FEF3C7',
+            },
+          }}
         >
-          Pay Later
+          Pay Later (COD)
         </Button>
+
         <Button
           variant="contained"
           disabled={submitting}
@@ -393,7 +457,8 @@ export default function DirectUpiPaymentModal({
             borderRadius: 2,
             bgcolor: CHAI_MODAL_THEME.secondary,
             color: CHAI_MODAL_THEME.ink,
-            '&:hover': { bgcolor: '#F59E0B' },
+            textTransform: 'none',
+            '&:hover': { bgcolor: CHAI_MODAL_THEME.secondaryHover, color: '#FFFDF9' },
           }}
         >
           {submitting ? 'Saving...' : `I Have Paid ₹${amount}`}

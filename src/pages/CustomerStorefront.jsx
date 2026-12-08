@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Box,
@@ -29,14 +30,14 @@ import {
   CardContent,
   CardMedia,
   InputAdornment,
+  MenuItem,
+  LinearProgress,
 } from '@mui/material';
 import {
   ShoppingBag,
   Add,
   Remove,
-  Close,
   Search,
-  AdminPanelSettings,
   AccessTime,
   CheckCircle,
   LocalCafe,
@@ -46,6 +47,9 @@ import {
   WhatsApp,
   LocalOffer,
   DeleteOutline,
+  History,
+  Schedule,
+  Phone,
 } from '@mui/icons-material';
 import { erpApi, socket, connectSocket } from '../services/api';
 import BannerAndStoriesSection from '../components/BannerAndStoriesSection';
@@ -59,6 +63,8 @@ const TIP_PRESETS = [0, 10, 20, 30, 50];
 const CART_STORAGE_KEY = 'ck_customer_cart_v1';
 const CUSTOMER_PROFILE_STORAGE_KEY = 'ck_customer_profile_v1';
 const LAST_ORDER_STORAGE_KEY = 'ck_last_order_number_v1';
+const ACTIVE_ORDER_STORAGE_KEY = 'ck_active_order_number_v1';
+const ORDER_HISTORY_STORAGE_KEY = 'ck_order_history_v1';
 
 // Chai & Kulhad Color Palette
 const CHAI_THEME = {
@@ -86,6 +92,10 @@ const DEFAULT_CUSTOMER_FORM = {
   paymentMethod: 'UPI',
 };
 
+function sanitizePhone10(value) {
+  return String(value || '').replace(/\D/g, '').slice(-10);
+}
+
 function loadSavedCustomerForm() {
   try {
     const saved = localStorage.getItem(CUSTOMER_PROFILE_STORAGE_KEY);
@@ -94,7 +104,7 @@ function loadSavedCustomerForm() {
     return {
       ...DEFAULT_CUSTOMER_FORM,
       name: parsed.name || '',
-      phone: parsed.phone || '',
+      phone: sanitizePhone10(parsed.phone),
       address: parsed.address || '',
       area: parsed.area || '',
       paymentMethod: parsed.paymentMethod || 'UPI',
@@ -104,10 +114,70 @@ function loadSavedCustomerForm() {
   }
 }
 
+function loadSavedCart() {
+  try {
+    const saved = localStorage.getItem(CART_STORAGE_KEY);
+    if (!saved) return [];
+    const parsed = JSON.parse(saved);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => item && (item.productId || item._id || item.id || item.name))
+      .map((item, idx) => {
+        const productId = item.productId || item._id || item.id || item.name;
+        const unitPrice = Number(item.unitPrice ?? item.price ?? 0);
+        const qty = Math.max(1, Number(item.qty) || 1);
+        const addOns = Array.isArray(item.addOns) ? item.addOns : [];
+        const variant = item.variant || '';
+        const note = String(item.note || '').trim();
+        const lineKey =
+          item.lineKey ||
+          `${productId}::${variant || 'STD'}::${addOns
+            .map((a) => a.name)
+            .sort()
+            .join(',')}::${note || idx}`;
+        return {
+          ...item,
+          lineKey,
+          productId,
+          unitPrice: Number.isFinite(unitPrice) ? unitPrice : 0,
+          qty,
+          addOns,
+          variant,
+          note,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
 function isOrderWaitingForKitchenAcceptance(order) {
   if (!order) return false;
   const st = String(order.status || '').trim().toLowerCase();
   return st === 'new' || st === 'pending' || st === 'placed';
+}
+
+function isOrderRejected(order) {
+  const st = String(order?.status || '').trim().toLowerCase();
+  return st === 'rejected' || st === 'cancelled' || st === 'canceled';
+}
+
+function isOrderDelivered(order) {
+  return String(order?.status || '').trim().toLowerCase() === 'delivered';
+}
+
+function isOrderTerminal(order) {
+  return isOrderRejected(order) || isOrderDelivered(order);
+}
+
+// Admin "Dispatch" dabate hi status "Out for Delivery" ho jata hai — yahin se timer band
+function isOrderDispatched(order) {
+  if (!order) return false;
+  const st = String(order.status || '').trim().toLowerCase();
+  return (
+    ['out for delivery', 'dispatched', 'delivered'].includes(st) ||
+    Boolean(order.delivery?.dispatchedAt || order.dispatchedAt)
+  );
 }
 
 function getRiderDetails(order) {
@@ -130,6 +200,110 @@ function getOrderTip(order) {
   return Number(order.tipAmount ?? order.delivery?.tipAmount ?? order.deliveryMeta?.tipAmount ?? 0) || 0;
 }
 
+function getScheduledAt(order) {
+  if (!order?.isScheduled || !order?.scheduledFor) return 0;
+  const t = new Date(order.scheduledFor).getTime();
+  return Number.isNaN(t) ? 0 : t;
+}
+
+// ETA: server ka `estimatedDeliveryAt` agar hai toh wahi, warna (created/scheduled time + estimated minutes)
+function getOrderEtaTime(order, storeConfig) {
+  if (!order) return null;
+  const explicit = order.estimatedDeliveryAt || order.etaAt || order.delivery?.etaAt;
+  if (explicit) {
+    const t = new Date(explicit).getTime();
+    if (!Number.isNaN(t)) return t;
+  }
+  const base = getScheduledAt(order) || new Date(order.createdAt || Date.now()).getTime();
+  const mins = Number(order.estimatedMins || order.etaMinutes || storeConfig?.defaultEtaMins || 30);
+  return base + mins * 60000;
+}
+
+function formatClock(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function formatDateTime(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+function parseHM(str, fallbackMin) {
+  const m = /^(\d{1,2}):(\d{2})\s*(am|pm)?/i.exec(String(str || '').trim());
+  if (!m) return fallbackMin;
+  let hours = Number(m[1]);
+  const mins = Number(m[2]);
+  const meridiem = m[3]?.toLowerCase();
+  if (meridiem === 'pm' && hours < 12) hours += 12;
+  if (meridiem === 'am' && hours === 12) hours = 0;
+  if (hours > 23 || mins > 59) return fallbackMin;
+  return hours * 60 + mins;
+}
+
+// Kitchen ke operating window ke andar agle 24 ghante ke 15-min slots.
+// storeConfig.openingTime / closingTime ("HH:mm") chahiye, default 22:00 -> 07:30
+function buildScheduleSlots(storeConfig, now = new Date()) {
+  const open = parseHM(storeConfig?.openingTime, 22 * 60);
+  const close = parseHM(storeConfig?.closingTime, 7 * 60 + 30);
+  const overnight = close <= open;
+  const inWindow = (min) => {
+    if (open === close) return true; // 24x7 fallback
+    return overnight ? min >= open || min < close : min >= open && min < close;
+  };
+  const step = 15;
+  const lead = Number(storeConfig?.scheduleLeadMins || 30);
+
+  const start = new Date(now.getTime() + lead * 60000);
+  start.setSeconds(0, 0);
+  start.setMinutes(Math.ceil(start.getMinutes() / step) * step);
+
+  const end = now.getTime() + 24 * 3600000;
+  const todayStr = now.toDateString();
+  const tomorrowStr = new Date(now.getTime() + 86400000).toDateString();
+  const slots = [];
+
+  for (let t = start.getTime(); t <= end && slots.length < 64; t += step * 60000) {
+    const d = new Date(t);
+    const min = d.getHours() * 60 + d.getMinutes();
+    if (!inWindow(min)) continue;
+    const day =
+      d.toDateString() === todayStr
+        ? 'Aaj'
+        : d.toDateString() === tomorrowStr
+        ? 'Kal'
+        : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+    const time = d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
+    slots.push({ value: d.toISOString(), label: `${day}, ${time}` });
+  }
+  return slots;
+}
+
+function saveOrderToHistory(orderNumber) {
+  if (!orderNumber) return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(ORDER_HISTORY_STORAGE_KEY) || '[]');
+    const list = (Array.isArray(raw) ? raw : []).filter((n) => n !== orderNumber);
+    list.unshift(orderNumber);
+    localStorage.setItem(ORDER_HISTORY_STORAGE_KEY, JSON.stringify(list.slice(0, 50)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function buildWhatsAppOrderLink(order) {
   if (!order) return '';
   const digits = String(order.customerSnapshot?.phone || order.customer?.phone || '').replace(/\D/g, '');
@@ -145,7 +319,7 @@ function buildWhatsAppOrderLink(order) {
       ? `\n\n🛵 *Delivery Partner:* ${rider.name || 'Assigned'}${rider.phone ? ` (${rider.phone})` : ''}${
           rider.vehicleNumber ? ` • ${rider.vehicleNumber}` : ''
         }`
-      : '\n\n⏳ *Waiting for kitchen accept you order*';
+      : '\n\n⏳ *Kitchen aapka order accept karne wala hai*';
 
   const text =
     [
@@ -258,11 +432,191 @@ function renderOrderPaymentAndStatusAlert(order, storeConfig) {
           }
         >
           <strong>Order {order.status}:</strong>{' '}
-          {order.cancellationReason || 'Payment verify nahi ho payi ya order reject kiya gaya.'}
+          {order.cancellationReason ||
+            (order.autoCancelled
+              ? 'Scheduled time tak kitchen ne order accept nahi kiya, isliye auto-cancel ho gaya.'
+              : 'Payment verify nahi ho payi ya order reject kiya gaya.')}
           {' — '}
           Adhik jankari ke liye <strong>WhatsApp Support</strong> par baat karein.
         </Alert>
       )}
+    </Box>
+  );
+}
+
+// Live ghadi — har second tick (sirf jab zaroorat ho)
+function useNow(active) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  return now;
+}
+
+// Order ka live hissa: scheduled countdown / ETA countdown / dispatch ke baad sirf rider details
+function OrderLiveInfo({ order, storeConfig }) {
+  const terminal = isOrderTerminal(order);
+  const dispatched = isOrderDispatched(order);
+  const now = useNow(Boolean(order) && !terminal && !dispatched);
+  if (!order || isOrderRejected(order)) return null;
+
+  const waiting = isOrderWaitingForKitchenAcceptance(order);
+  const scheduledAt = getScheduledAt(order);
+  const rider = getRiderDetails(order);
+  const tip = getOrderTip(order);
+
+  if (isOrderDelivered(order)) {
+    return (
+      <Alert severity="success" sx={{ mt: 1.2, borderRadius: 2 }}>
+        Order deliver ho gaya! Chai ka maza lijiye ☕
+      </Alert>
+    );
+  }
+
+  // Dispatch ke baad: timer band, sirf delivery partner
+  if (dispatched) {
+    return (
+      <Box
+        sx={{
+          mt: 1.2,
+          p: 1.5,
+          borderRadius: 2,
+          bgcolor: CHAI_THEME.surfaceWarm,
+          border: `1px solid ${CHAI_THEME.border}`,
+        }}
+      >
+        <Stack direction="row" spacing={1} alignItems="center">
+          <DeliveryDining sx={{ color: CHAI_THEME.primary }} fontSize="small" />
+          <Typography variant="body2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+            Aapka order raaste mein hai
+          </Typography>
+          <Chip size="small" color="success" label="LIVE" sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800 }} />
+        </Stack>
+        {rider && (rider.name || rider.phone || rider.vehicleNumber) ? (
+          <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1} sx={{ mt: 1 }}>
+            <Box>
+              <Typography variant="body1" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+                {rider.name || 'Delivery Partner'}
+              </Typography>
+              {rider.vehicleNumber && (
+                <Typography variant="caption" sx={{ color: CHAI_THEME.inkMuted }} display="block">
+                  Vehicle: {rider.vehicleNumber}
+                </Typography>
+              )}
+              {tip > 0 && (
+                <Typography variant="caption" sx={{ color: CHAI_THEME.inkMuted }} display="block">
+                  Aapki tip: ₹{tip}
+                </Typography>
+              )}
+            </Box>
+            {rider.phone && (
+              <Button
+                size="small"
+                variant="contained"
+                component="a"
+                href={`tel:${rider.phone}`}
+                startIcon={<Phone />}
+                sx={{
+                  bgcolor: CHAI_THEME.primary,
+                  fontWeight: 700,
+                  borderRadius: 2,
+                  '&:hover': { bgcolor: CHAI_THEME.primaryHover },
+                }}
+              >
+                Call
+              </Button>
+            )}
+          </Stack>
+        ) : (
+          <Typography variant="body2" sx={{ mt: 0.75, color: CHAI_THEME.inkMuted }}>
+            Delivery partner ki details jaldi dikhengi…
+          </Typography>
+        )}
+      </Box>
+    );
+  }
+
+  // Scheduled order, abhi time nahi hua
+  if (scheduledAt > 0 && now < scheduledAt) {
+    return (
+      <Box
+        sx={{
+          mt: 1.2,
+          p: 1.5,
+          borderRadius: 2,
+          bgcolor: CHAI_THEME.surfaceWarm,
+          border: `1px dashed ${CHAI_THEME.secondary}`,
+        }}
+      >
+        <Typography variant="body2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+          Aapka order {formatDateTime(order.scheduledFor)} ke liye schedule hai
+        </Typography>
+        <Typography
+          variant="h5"
+          fontWeight={900}
+          sx={{ color: CHAI_THEME.primary, my: 0.5, fontVariantNumeric: 'tabular-nums' }}
+        >
+          {formatClock(scheduledAt - now)}
+        </Typography>
+        {waiting && (
+          <Typography variant="caption" sx={{ color: '#B45309', fontWeight: 700 }}>
+            Dhyan dein: agar kitchen scheduled time tak order accept nahi karta, toh order auto-cancel ho jayega.
+          </Typography>
+        )}
+      </Box>
+    );
+  }
+
+  // ETA countdown (auto decrease)
+  const etaAt = getOrderEtaTime(order, storeConfig);
+  if (!etaAt) return null;
+  const startAt = scheduledAt || new Date(order.createdAt || Date.now()).getTime();
+  const remaining = etaAt - now;
+  const pct = Math.min(100, Math.max(0, ((now - startAt) / Math.max(1, etaAt - startAt)) * 100));
+
+  return (
+    <Box
+      sx={{
+        mt: 1.2,
+        p: 1.5,
+        borderRadius: 2,
+        bgcolor: CHAI_THEME.surfaceWarm,
+        border: `1px solid ${CHAI_THEME.border}`,
+      }}
+    >
+      <Typography variant="caption" sx={{ color: CHAI_THEME.inkMuted, fontWeight: 700 }}>
+        {waiting ? 'Estimated time (kitchen accept karne par confirm hoga)' : 'Aapka order is time mein pahunchega'}
+      </Typography>
+      {remaining > 0 ? (
+        <Typography
+          variant="h4"
+          fontWeight={900}
+          sx={{ color: CHAI_THEME.primary, fontVariantNumeric: 'tabular-nums', lineHeight: 1.2 }}
+        >
+          {formatClock(remaining)}{' '}
+          <Typography component="span" variant="body2" fontWeight={700}>
+            min
+          </Typography>
+        </Typography>
+      ) : (
+        <Typography variant="body1" fontWeight={800} sx={{ color: '#B45309', mt: 0.5 }}>
+          Thoda delay ho raha hai — kitchen jaldi hi dispatch karega 🙏
+        </Typography>
+      )}
+      <LinearProgress
+        variant="determinate"
+        value={pct}
+        sx={{
+          mt: 1,
+          height: 6,
+          borderRadius: 3,
+          bgcolor: '#F3E3CC',
+          '& .MuiLinearProgress-bar': { bgcolor: CHAI_THEME.primary },
+        }}
+      />
     </Box>
   );
 }
@@ -278,14 +632,7 @@ export default function CustomerStorefront() {
   const [slotFilter, setSlotFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const [cart, setCart] = useState(() => {
-    try {
-      const saved = localStorage.getItem(CART_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [cart, setCart] = useState(loadSavedCart);
   const [cartOpen, setCartOpen] = useState(false);
   const [tipAmount, setTipAmount] = useState(0);
 
@@ -299,6 +646,10 @@ export default function CustomerStorefront() {
   const [couponCode, setCouponCode] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState(null);
   const [placingOrder, setPlacingOrder] = useState(false);
+
+  // Schedule order (kitchen band hone par)
+  const [scheduleMode, setScheduleMode] = useState('NOW'); // NOW | LATER
+  const [scheduledSlot, setScheduledSlot] = useState('');
 
   const [upiModalOpen, setUpiModalOpen] = useState(false);
   const [upiPaymentRef, setUpiPaymentRef] = useState('');
@@ -324,17 +675,27 @@ export default function CustomerStorefront() {
 
   const [toast, setToast] = useState({ open: false, severity: 'info', message: '' });
 
-  const showToast = (severity, message) => {
+  const showToast = useCallback((severity, message) => {
     setToast({ open: true, severity, message });
-  };
+  }, []);
 
   // Keep latest order state accessible inside persistent socket listeners
   const placedOrderRef = useRef(placedOrder);
   const trackedOrderRef = useRef(trackedOrder);
   const mergingIntoOrderIdRef = useRef(mergingIntoOrderId);
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
 
   useEffect(() => {
     placedOrderRef.current = placedOrder;
+    // Refresh ke baad order wapas laane ke liye order number save karo
+    if (placedOrder?.orderNumber) {
+      try {
+        localStorage.setItem(ACTIVE_ORDER_STORAGE_KEY, placedOrder.orderNumber);
+      } catch {
+        // ignore storage errors
+      }
+    }
   }, [placedOrder]);
 
   useEffect(() => {
@@ -357,7 +718,7 @@ export default function CustomerStorefront() {
     try {
       const toPersist = {
         name: customerForm.name || '',
-        phone: customerForm.phone || '',
+        phone: sanitizePhone10(customerForm.phone),
         address: customerForm.address || '',
         area: customerForm.area || '',
         paymentMethod: customerForm.paymentMethod || 'UPI',
@@ -374,31 +735,28 @@ export default function CustomerStorefront() {
     customerForm.paymentMethod,
   ]);
 
-  const loadStorefront = async () => {
-    setLoading(true);
-    try {
-      const res = await erpApi.getStorefrontConfig();
-      setStoreConfig(res.settings || null);
-      setCategories(Array.isArray(res.categories) ? res.categories : []);
-      setProducts(Array.isArray(res.products) ? res.products : []);
-    } catch (err) {
-      showToast('error', err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
+  const loadStorefront = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const res = await erpApi.getStorefrontConfig();
+        setStoreConfig(res?.settings || null);
+        setCategories(Array.isArray(res?.categories) ? res.categories : []);
+        setProducts(Array.isArray(res?.products) ? res.products : []);
+      } catch (err) {
+        if (!silent) {
+          showToast('error', err?.message || 'Storefront load nahi ho paya.');
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [showToast]
+  );
 
-  useEffect(() => {
-    loadStorefront();
-    connectSocket();
-
-    const handleStoreUpdate = (updated) => {
-      if (updated) setStoreConfig(updated);
-    };
-    const handleMenuUpdate = () => {
-      loadStorefront();
-    };
-    const handleOrderUpdate = (ord) => {
+  // Ek jagah se order update apply (socket + polling dono yahi use karte hain)
+  const applyOrderUpdate = useCallback(
+    (ord) => {
       if (!ord) return;
 
       const currentPlaced = placedOrderRef.current;
@@ -414,6 +772,8 @@ export default function CustomerStorefront() {
 
       if (isSamePlacedOrder) {
         const prevStatus = currentPlaced.status;
+        const prevRiderName = getRiderDetails(currentPlaced)?.name || '';
+        placedOrderRef.current = ord;
         setPlacedOrder(ord);
 
         if (!isOrderWaitingForKitchenAcceptance(ord) && currentMergingId === ord._id) {
@@ -430,7 +790,10 @@ export default function CustomerStorefront() {
             showToast(
               'error',
               `Order ${ord.orderNumber} ${ord.status}: ${
-                ord.cancellationReason || 'Payment verify nahi ho payi.'
+                ord.cancellationReason ||
+                (ord.autoCancelled
+                  ? 'Scheduled time tak accept nahi hua.'
+                  : 'Payment verify nahi ho payi.')
               }`
             );
           } else {
@@ -439,7 +802,7 @@ export default function CustomerStorefront() {
         }
 
         const rider = getRiderDetails(ord);
-        if (rider?.name) {
+        if (rider?.name && rider.name !== prevRiderName) {
           showToast(
             'info',
             `Delivery Partner Assigned: ${rider.name}${rider.phone ? ` (${rider.phone})` : ''}`
@@ -448,30 +811,132 @@ export default function CustomerStorefront() {
       }
 
       if (isSameTrackedOrder) {
+        trackedOrderRef.current = ord;
         setTrackedOrder(ord);
       }
+    },
+    [showToast]
+  );
+
+  const refreshActiveOrder = useCallback(async () => {
+    const num = placedOrderRef.current?.orderNumber;
+    if (!num) return;
+    try {
+      const res = await erpApi.trackOrder(num);
+      if (res?.order) applyOrderUpdate(res.order);
+    } catch {
+      // network blip — next poll retry karega
+    }
+  }, [applyOrderUpdate]);
+
+  useEffect(() => {
+    loadStorefront();
+    connectSocket?.();
+
+    // Page refresh ke baad active order wapas laao
+    let savedNumber = '';
+    try {
+      savedNumber = localStorage.getItem(ACTIVE_ORDER_STORAGE_KEY) || '';
+    } catch {
+      // ignore storage errors
+    }
+    if (savedNumber) {
+      erpApi
+        .trackOrder(savedNumber)
+        .then((res) => {
+          const ord = res?.order;
+          if (!ord) return;
+          const age = Date.now() - new Date(ord.updatedAt || ord.createdAt || Date.now()).getTime();
+          if (isOrderTerminal(ord) && age > 3 * 3600000) {
+            try {
+              localStorage.removeItem(ACTIVE_ORDER_STORAGE_KEY);
+            } catch {
+              // ignore storage errors
+            }
+            return;
+          }
+          placedOrderRef.current = ord;
+          setPlacedOrder(ord);
+          socket?.emit?.('order:subscribe', { orderNumber: ord.orderNumber });
+        })
+        .catch(() => {});
+    }
+
+    const handleStoreUpdate = (updated) => {
+      if (updated) setStoreConfig((prev) => ({ ...(prev || {}), ...updated }));
+    };
+    const handleMenuUpdate = () => {
+      loadStorefront(true);
+    };
+    const handleConnect = () => {
+      const n = placedOrderRef.current?.orderNumber;
+      if (n) socket?.emit?.('order:subscribe', { orderNumber: n });
+      refreshActiveOrder();
     };
 
-    socket.on('store:updated', handleStoreUpdate);
-    socket.on('menu:updated', handleMenuUpdate);
-    socket.on('order:updated', handleOrderUpdate);
+    socket?.on?.('store:updated', handleStoreUpdate);
+    socket?.on?.('store:settings_updated', handleStoreUpdate);
+    socket?.on?.('menu:updated', handleMenuUpdate);
+    socket?.on?.('order:updated', applyOrderUpdate);
+    socket?.on?.('connect', handleConnect);
 
     return () => {
-      socket.off('store:updated', handleStoreUpdate);
-      socket.off('menu:updated', handleMenuUpdate);
-      socket.off('order:updated', handleOrderUpdate);
+      socket?.off?.('store:updated', handleStoreUpdate);
+      socket?.off?.('store:settings_updated', handleStoreUpdate);
+      socket?.off?.('menu:updated', handleMenuUpdate);
+      socket?.off?.('order:updated', applyOrderUpdate);
+      socket?.off?.('connect', handleConnect);
     };
-  }, []);
+  }, [loadStorefront, applyOrderUpdate, refreshActiveOrder]);
+
+  // Backup: socket miss ho jaye toh bhi har 15s refresh + tab wapas aane par refresh
+  const activeOrderNumber = placedOrder?.orderNumber;
+  const activeOrderTerminal = isOrderTerminal(placedOrder);
+  useEffect(() => {
+    if (!activeOrderNumber || activeOrderTerminal) return undefined;
+    const id = setInterval(refreshActiveOrder, 15000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshActiveOrder();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [activeOrderNumber, activeOrderTerminal, refreshActiveOrder]);
+
+  // Jo items ab menu mein available nahi, unhe cart se hatao
+  useEffect(() => {
+    if (loading || products.length === 0) return;
+    const prev = cartRef.current;
+    const valid = prev.filter((c) => {
+      const p = products.find(
+        (x) => String(x._id || x.id || x.name) === String(c.productId)
+      );
+      return p && p.inStock !== false;
+    });
+    if (valid.length !== prev.length) {
+      setCart(valid);
+      showToast('warning', 'Kuch items ab available nahi hain, unhe cart se hata diya gaya.');
+    }
+  }, [products, loading, showToast]);
+
+  const dismissActiveOrder = () => {
+    try {
+      localStorage.removeItem(ACTIVE_ORDER_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    placedOrderRef.current = null;
+    setPlacedOrder(null);
+    setMergingIntoOrderId('');
+  };
 
   const handleTrackedOrderLiveUpdate = (liveOrder) => {
     if (!liveOrder) return;
+    applyOrderUpdate(liveOrder);
+    trackedOrderRef.current = liveOrder;
     setTrackedOrder(liveOrder);
-    if (
-      placedOrder &&
-      (liveOrder._id === placedOrder._id || liveOrder.orderNumber === placedOrder.orderNumber)
-    ) {
-      setPlacedOrder(liveOrder);
-    }
   };
 
   const handleConfirmUpiPaid = async (targetOrder, { paymentRef = '', upiIdValue = '' } = {}) => {
@@ -485,7 +950,8 @@ export default function CustomerStorefront() {
         customerUpiId: String(upiIdValue || customerUpiId || '').trim(),
         status: 'Pending Verification',
       });
-      const nextOrder = res?.order || orderObj;
+      const nextOrder = res?.order || res?.data?.order || orderObj;
+      placedOrderRef.current = nextOrder;
       setPlacedOrder(nextOrder);
       if (trackedOrder?._id === nextOrder._id) {
         setTrackedOrder(nextOrder);
@@ -496,7 +962,10 @@ export default function CustomerStorefront() {
       showToast('success', 'UPI payment details kitchen ko bhej di gayi hain!');
       return nextOrder;
     } catch (err) {
-      showToast('warning', `Order place ho gaya hai, par payment status update nahi hua: ${err.message}`);
+      showToast(
+        'warning',
+        `Order place ho gaya hai, par payment status update nahi hua: ${err?.message || 'Error'}`
+      );
       return orderObj;
     } finally {
       setConfirmingPayment(false);
@@ -532,7 +1001,7 @@ export default function CustomerStorefront() {
   };
 
   const openCustomizeOrAdd = (product) => {
-    if (!product.inStock) {
+    if (product.inStock === false) {
       showToast('warning', `${product.name} filhaal Out of Stock hai.`);
       return;
     }
@@ -551,15 +1020,17 @@ export default function CustomerStorefront() {
   };
 
   const addToCartDirect = (product, variantName, addonsList, note) => {
+    const cleanNote = String(note || '').trim();
     const variantObj = (product.variants || []).find((v) => v.name === variantName);
     const unitPrice = Number(product.price || 0) + Number(variantObj?.priceDelta || 0);
     const addonsTotal = (addonsList || []).reduce((sum, a) => sum + Number(a.price || 0), 0);
     const finalUnitPrice = unitPrice + addonsTotal;
+    const resolvedProductId = product._id || product.id || product.name;
 
-    const lineKey = `${product._id || product.id}::${variantName || 'STD'}::${(addonsList || [])
+    const lineKey = `${resolvedProductId}::${variantName || 'STD'}::${(addonsList || [])
       .map((a) => a.name)
       .sort()
-      .join(',')}::${note.trim()}`;
+      .join(',')}::${cleanNote}`;
 
     setCart((prev) => {
       const idx = prev.findIndex((c) => c.lineKey === lineKey);
@@ -572,13 +1043,13 @@ export default function CustomerStorefront() {
         ...prev,
         {
           lineKey,
-          productId: product._id || product.id,
+          productId: resolvedProductId,
           name: product.name,
           image: product.image || '',
           isVeg: product.isVeg !== false,
           variant: variantName || '',
           addOns: addonsList || [],
-          note: note.trim(),
+          note: cleanNote,
           unitPrice: finalUnitPrice,
           foodCost: Number(product.foodCost || 0),
           qty: 1,
@@ -588,7 +1059,9 @@ export default function CustomerStorefront() {
 
     showToast(
       'success',
-      mergingIntoOrderId ? `${product.name} same bill ke liye add kiya gaya.` : `${product.name} cart mein add hua.`
+      mergingIntoOrderId
+        ? `${product.name} same bill ke liye add kiya gaya.`
+        : `${product.name} cart mein add hua.`
     );
   };
 
@@ -604,13 +1077,21 @@ export default function CustomerStorefront() {
   const updateCartQty = (lineKey, delta) => {
     setCart((prev) =>
       prev
-        .map((item) => (item.lineKey === lineKey ? { ...item, qty: item.qty + delta } : item))
+        .map((item) =>
+          (item.lineKey ?? item._id ?? item.id) === lineKey
+            ? { ...item, qty: Number(item.qty || 1) + delta }
+            : item
+        )
         .filter((item) => item.qty > 0)
     );
   };
 
   const subtotal = useMemo(
-    () => cart.reduce((sum, item) => sum + Number(item.unitPrice || 0) * Number(item.qty || 1), 0),
+    () =>
+      cart.reduce(
+        (sum, item) => sum + Number(item.unitPrice ?? item.price ?? 0) * Number(item.qty || 1),
+        0
+      ),
     [cart]
   );
 
@@ -637,8 +1118,17 @@ export default function CustomerStorefront() {
 
   const discountAmount = useMemo(() => {
     if (!appliedCoupon || subtotal === 0) return 0;
-    return Number(appliedCoupon.discountAmount || 0);
+    return Math.min(subtotal, Number(appliedCoupon.discountAmount || 0));
   }, [appliedCoupon, subtotal]);
+
+  // Cart badla toh purana coupon discount galat ho jata hai — dobara apply karwao
+  useEffect(() => {
+    if (appliedCoupon && appliedCoupon.forSubtotal !== subtotal) {
+      setAppliedCoupon(null);
+      showToast('info', 'Cart change hua, coupon dobara apply karein.');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subtotal]);
 
   const cleanTip = Math.max(0, Number(tipAmount) || 0);
 
@@ -649,29 +1139,55 @@ export default function CustomerStorefront() {
   }, [storeConfig, subtotal, discountAmount]);
 
   const grandTotal = Math.max(0, subtotal - discountAmount + deliveryFee + taxAmount + cleanTip);
-  const MIN_ORDER_AMOUNT = 120;
-  const effectiveOrderAmount = Number(subtotal ?? grandTotal ?? 0);
-  const isBelowMinOrder = effectiveOrderAmount < MIN_ORDER_AMOUNT;
-  const amountShortForMinOrder = Math.max(0, MIN_ORDER_AMOUNT - effectiveOrderAmount);
+
+  // Supports both `isOpen` and `isKitchenOpen` from backend settings
+  const rawKitchenOpen =
+    storeConfig?.isOpen !== undefined
+      ? Boolean(storeConfig.isOpen)
+      : storeConfig?.isKitchenOpen !== undefined
+      ? Boolean(storeConfig.isKitchenOpen)
+      : true;
+
+  const isKitchenAcceptingOrders = Boolean(rawKitchenOpen && !storeConfig?.temporaryPause);
+  const mustSchedule = Boolean(storeConfig) && !isKitchenAcceptingOrders && !isMergingSameBill;
+  const isScheduledOrder = !isMergingSameBill && (mustSchedule || scheduleMode === 'LATER');
+
+  const scheduleSlots = useMemo(
+    () => (checkoutOpen ? buildScheduleSlots(storeConfig) : []),
+    [checkoutOpen, storeConfig]
+  );
+
+  useEffect(() => {
+    if (!checkoutOpen || !isScheduledOrder) return;
+    if (!scheduleSlots.some((s) => s.value === scheduledSlot)) {
+      setScheduledSlot(scheduleSlots[0]?.value || '');
+    }
+  }, [checkoutOpen, isScheduledOrder, scheduleSlots, scheduledSlot]);
 
   const handleApplyCoupon = async () => {
     if (!couponCode.trim()) return;
+    const cleanPhone = sanitizePhone10(customerForm.phone);
+    if (cleanPhone.length < 10) {
+      showToast('warning', 'Coupon apply karne ke liye pehle apna 10-digit mobile number daalein.');
+      return;
+    }
     try {
       const res = await erpApi.validateCoupon({
         code: couponCode.trim().toUpperCase(),
         subtotal,
-        phone: customerForm.phone.trim(),
+        phone: cleanPhone,
       });
-      setAppliedCoupon(res.coupon);
+      setAppliedCoupon({ ...res.coupon, forSubtotal: subtotal });
       showToast('success', `Coupon ${res.coupon.code} applied (₹${res.coupon.discountAmount} off).`);
     } catch (err) {
       setAppliedCoupon(null);
-      showToast('error', err.message);
+      showToast('error', err?.message || 'Coupon apply nahi ho paya.');
     }
   };
 
   const handlePlaceOrder = async (e) => {
     if (e) e.preventDefault();
+    if (placingOrder) return;
 
     if (!meetsMinimumOrder) {
       showToast(
@@ -680,12 +1196,10 @@ export default function CustomerStorefront() {
       );
       return;
     }
+
+    const cleanPhone = sanitizePhone10(customerForm.phone);
     if (!isMergingSameBill) {
-      if (
-        !customerForm.name.trim() ||
-        customerForm.phone.trim().length < 10 ||
-        !customerForm.address.trim()
-      ) {
+      if (!customerForm.name.trim() || cleanPhone.length < 10 || !customerForm.address.trim()) {
         showToast('warning', 'Kripya apna naam, 10-digit mobile number aur delivery address bharein.');
         return;
       }
@@ -694,17 +1208,25 @@ export default function CustomerStorefront() {
       showToast('warning', 'Aapka cart khali hai.');
       return;
     }
+    if (isScheduledOrder && !scheduledSlot) {
+      showToast('warning', 'Order schedule karne ke liye time slot chunein.');
+      return;
+    }
 
     setPlacingOrder(true);
     try {
       const payload = {
         source: 'Own Website',
-        appendToOrderId: isMergingSameBill ? placedOrder._id : '',
-        appendToOrderNumber: isMergingSameBill ? placedOrder.orderNumber : '',
+        ...(isMergingSameBill
+          ? {
+              appendToOrderId: placedOrder._id,
+              appendToOrderNumber: placedOrder.orderNumber,
+            }
+          : {}),
         tipAmount: cleanTip,
         customer: {
           name: customerForm.name.trim() || placedOrder?.customerSnapshot?.name || '',
-          phone: customerForm.phone.trim() || placedOrder?.customerSnapshot?.phone || '',
+          phone: cleanPhone || sanitizePhone10(placedOrder?.customerSnapshot?.phone),
           address: customerForm.address.trim() || placedOrder?.customerSnapshot?.address || '',
           area:
             customerForm.area.trim() ||
@@ -713,57 +1235,116 @@ export default function CustomerStorefront() {
             'Main City',
         },
         cookingInstructions: customerForm.cookingInstructions.trim(),
-        paymentMethod: customerForm.paymentMethod,
-        couponCode: appliedCoupon?.code || '',
+        paymentMethod: customerForm.paymentMethod || 'UPI',
+        ...(appliedCoupon?.code ? { couponCode: appliedCoupon.code } : {}),
+        isScheduled: Boolean(isScheduledOrder),
+        scheduledFor: isScheduledOrder ? scheduledSlot : null,
+        autoCancelIfNotAccepted: Boolean(isScheduledOrder),
         items: cart.map((c) => ({
           productId: c.productId,
           name: c.name,
-          qty: c.qty,
-          price: c.unitPrice,
-          variant: c.variant,
-          addOns: c.addOns,
-          note: c.note,
+          qty: Math.max(1, Number(c.qty) || 1),
+          price: Number(c.unitPrice ?? c.price ?? 0),
+          variant: c.variant || '',
+          addOns: Array.isArray(c.addOns) ? c.addOns : [],
+          note: c.note || '',
         })),
       };
 
       const res = await erpApi.createOrder(payload);
-      const createdOrd = res.order;
+      const createdOrd = res?.order || res?.data?.order || (res?._id ? res : null);
+      if (!createdOrd) {
+        throw new Error(res?.message || 'Server ne valid order response nahi bheja.');
+      }
 
+      placedOrderRef.current = createdOrd;
       setPlacedOrder(createdOrd);
       setTrackedOrder(createdOrd);
-      setTrackInput(createdOrd.orderNumber);
-      try {
-        localStorage.setItem(LAST_ORDER_STORAGE_KEY, createdOrd.orderNumber);
-      } catch {
-        // ignore storage errors
+      if (createdOrd.orderNumber) {
+        setTrackInput(createdOrd.orderNumber);
+        try {
+          localStorage.setItem(LAST_ORDER_STORAGE_KEY, createdOrd.orderNumber);
+        } catch {
+          // ignore storage errors
+        }
+        saveOrderToHistory(createdOrd.orderNumber);
+        socket?.emit?.('order:subscribe', { orderNumber: createdOrd.orderNumber });
       }
+
       setCart([]);
       setTipAmount(0);
       setAppliedCoupon(null);
       setCouponCode('');
       setMergingIntoOrderId('');
+      setScheduleMode('NOW');
       setCustomerForm((prev) => ({ ...prev, cookingInstructions: '' }));
       setCheckoutOpen(false);
       setCartOpen(false);
 
-      if (customerForm.paymentMethod === 'UPI' && createdOrd?._id) {
+      if ((customerForm.paymentMethod || 'UPI') === 'UPI' && createdOrd?._id) {
         setUpiModalOpen(true);
       }
 
-      if (res.merged) {
+      if (res?.merged) {
         showToast(
           'success',
           `Items bill ${createdOrd.orderNumber} mein add ho gaye! Updated total: ₹${createdOrd.totalAmount}`
+        );
+      } else if (isScheduledOrder) {
+        showToast(
+          'success',
+          `Order ${createdOrd.orderNumber} ${formatDateTime(scheduledSlot)} ke liye schedule ho gaya!`
         );
       } else {
         showToast('success', `Order ${createdOrd.orderNumber} place ho gaya!`);
       }
     } catch (err) {
-      showToast('error', err.message);
+      showToast('error', err?.message || 'Order place nahi ho paya. Kripya dubara try karein.');
     } finally {
       setPlacingOrder(false);
     }
   };
+
+  const handlePayLaterSwitchToCod = useCallback(
+    async (targetOrder) => {
+      const activeOrder = targetOrder || placedOrder;
+      if (!activeOrder?._id) {
+        setUpiModalOpen(false);
+        return;
+      }
+
+      try {
+        setConfirmingPayment(true);
+        const res = await erpApi.confirmUpiPayment(activeOrder._id, {
+          paymentMethod: 'COD',
+          paymentStatus: 'Pending (COD)',
+        });
+
+        const updatedOrder = res?.order ||
+          res?.data?.order || {
+            ...activeOrder,
+            paymentMethod: 'COD',
+            paymentStatus: 'Pending (COD)',
+          };
+
+        placedOrderRef.current = updatedOrder;
+        setPlacedOrder(updatedOrder);
+        setTrackedOrder((prev) =>
+          prev && String(prev._id) === String(updatedOrder._id) ? updatedOrder : prev
+        );
+        setUpiModalOpen(false);
+        showToast(
+          'info',
+          `Order #${updatedOrder.orderNumber || ''} Cash on Delivery (COD) mein switch ho gaya hai.`
+        );
+      } catch (err) {
+        showToast('error', err?.message || 'COD mein update nahi ho paya.');
+      } finally {
+        setConfirmingPayment(false);
+      }
+    },
+    [placedOrder, showToast]
+  );
 
   const handleTrackOrder = async (e) => {
     e.preventDefault();
@@ -771,10 +1352,10 @@ export default function CustomerStorefront() {
     setTrackingLoading(true);
     try {
       const res = await erpApi.trackOrder(trackInput.trim());
-      setTrackedOrder(res.order);
+      setTrackedOrder(res?.order || null);
     } catch (err) {
       setTrackedOrder(null);
-      showToast('error', err.message);
+      showToast('error', err?.message || 'Order nahi mila.');
     } finally {
       setTrackingLoading(false);
     }
@@ -810,10 +1391,10 @@ export default function CustomerStorefront() {
     });
   }, [products, selectedCategory, dietFilter, slotFilter, searchQuery]);
 
-  const isKitchenAcceptingOrders = Boolean(storeConfig?.isOpen && !storeConfig?.temporaryPause);
-  const totalCartItems = cart.reduce((s, c) => s + c.qty, 0);
-  const placedRider = getRiderDetails(placedOrder);
+  const totalCartItems = cart.reduce((s, c) => s + Number(c.qty || 1), 0);
   const trackedRider = getRiderDetails(trackedOrder);
+  const operatingText =
+    storeConfig?.operatingHoursText || '10:00 PM – 7:30 AM • Fresh Kulhad & Snacks';
 
   return (
     <Box
@@ -873,7 +1454,7 @@ export default function CustomerStorefront() {
                   noWrap
                   sx={{ color: CHAI_THEME.ink, fontSize: { xs: '0.96rem', sm: '1.1rem' } }}
                 >
-                  {storeConfig?.businessName || 'Kulhad & Masala Chai'}
+                  {storeConfig?.businessName || storeConfig?.storeName || 'Kulhad & Masala Chai'}
                 </Typography>
                 <Chip
                   size="small"
@@ -899,7 +1480,7 @@ export default function CustomerStorefront() {
                 }}
               >
                 <AccessTime sx={{ fontSize: 13, color: CHAI_THEME.secondary }} />
-                {storeConfig?.operatingHoursText || '10:00 PM – 7:30 AM • Fresh Kulhad & Snacks'}
+                {operatingText}
               </Typography>
             </Box>
           </Box>
@@ -923,19 +1504,20 @@ export default function CustomerStorefront() {
             </Button>
             <Button
               size="small"
-              variant="contained"
+              variant="outlined"
               component={Link}
-              to="/admin"
-              startIcon={<AdminPanelSettings sx={{ fontSize: 17 }} />}
+              to="/orders"
+              startIcon={<History sx={{ fontSize: 17 }} />}
               sx={{
-                bgcolor: CHAI_THEME.ink,
-                color: '#FFFDF9',
+                borderColor: CHAI_THEME.border,
+                color: CHAI_THEME.ink,
+                bgcolor: CHAI_THEME.surface,
                 fontWeight: 700,
                 borderRadius: 2,
-                '&:hover': { bgcolor: '#432312' },
+                '&:hover': { borderColor: CHAI_THEME.primary, bgcolor: CHAI_THEME.surfaceWarm },
               }}
             >
-              Admin
+              My Orders
             </Button>
             <IconButton
               onClick={() => setCartOpen(true)}
@@ -977,7 +1559,7 @@ export default function CustomerStorefront() {
         >
           <Box>
             <Typography variant="overline" sx={{ color: '#FDE68A', letterSpacing: 1.2, fontWeight: 700 }}>
-              GARAM CHAI • KULHAD & SNACKS
+              GARAM CHAI • KULHAD &amp; SNACKS
             </Typography>
             <Typography variant="h6" fontWeight={800} sx={{ lineHeight: 1.25, mt: 0.25 }}>
               Kadak Masala Chai aur Tazaa Nashta — Seedha Aapke Darwaze Par
@@ -1008,10 +1590,15 @@ export default function CustomerStorefront() {
 
         <BannerAndStoriesSection onNavigateLink={handleBannerNavigate} />
 
-        {!isKitchenAcceptingOrders && (
-          <Alert severity="warning" sx={{ mb: 2, borderRadius: 2.5 }}>
-            Chai & kitchen counter filhaal{' '}
-            {storeConfig?.temporaryPause ? 'temporarily paused' : 'closed'} hai. Orders mein deri ho sakti hai.
+        {/* Kitchen band hone par user ko dikhao + schedule option */}
+        {storeConfig && !isKitchenAcceptingOrders && (
+          <Alert severity="warning" icon={<Schedule />} sx={{ mb: 2, borderRadius: 2.5 }}>
+            <strong>
+              Kitchen abhi {storeConfig?.temporaryPause ? 'temporarily paused' : 'band'} hai.
+            </strong>{' '}
+            Timing: {operatingText}. Aap menu se items chunke apna order baad ke liye{' '}
+            <strong>schedule</strong> kar sakte hain. Agar kitchen scheduled time tak order accept
+            nahi karta, toh order auto-cancel ho jayega.
           </Alert>
         )}
 
@@ -1038,8 +1625,8 @@ export default function CustomerStorefront() {
               alignItems={{ xs: 'flex-start', sm: 'center' }}
               gap={1.5}
             >
-              <Box sx={{ flex: 1 }}>
-                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+              <Box sx={{ flex: 1, width: '100%' }}>
+                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
                   <Typography variant="subtitle1" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
                     Bill / Order #{placedOrder.orderNumber}
                   </Typography>
@@ -1054,7 +1641,7 @@ export default function CustomerStorefront() {
                     }
                     label={
                       isOrderWaitingForKitchenAcceptance(placedOrder)
-                        ? 'Waiting for kitchen accept you order'
+                        ? 'Kitchen accept karega'
                         : placedOrder.status
                     }
                     color={
@@ -1066,6 +1653,15 @@ export default function CustomerStorefront() {
                     }
                     sx={{ fontWeight: 700 }}
                   />
+                  {placedOrder.isScheduled && (
+                    <Chip
+                      size="small"
+                      variant="outlined"
+                      icon={<Schedule sx={{ fontSize: 14 }} />}
+                      label="Scheduled"
+                      sx={{ fontWeight: 700 }}
+                    />
+                  )}
                 </Stack>
 
                 <Typography variant="body2" sx={{ mt: 0.6, color: CHAI_THEME.inkMuted }}>
@@ -1083,36 +1679,17 @@ export default function CustomerStorefront() {
                       • Rider Tip: <strong>₹{getOrderTip(placedOrder)}</strong>
                     </>
                   )}{' '}
-                  • Total Bill: <strong style={{ color: CHAI_THEME.primary }}>₹{placedOrder.totalAmount}</strong> (
+                  • Total Bill:{' '}
+                  <strong style={{ color: CHAI_THEME.primary }}>₹{placedOrder.totalAmount}</strong> (
                   {placedOrder.paymentMethod})
                 </Typography>
 
-                {renderOrderPaymentAndStatusAlert(placedOrder, storeConfig)}
+                <OrderLiveInfo order={placedOrder} storeConfig={storeConfig} />
 
-                {placedRider && (placedRider.name || placedRider.phone) && (
-                  <Box
-                    sx={{
-                      mt: 1.2,
-                      p: 1.25,
-                      borderRadius: 2,
-                      bgcolor: CHAI_THEME.surfaceWarm,
-                      border: `1px solid ${CHAI_THEME.border}`,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 1,
-                    }}
-                  >
-                    <DeliveryDining sx={{ color: CHAI_THEME.primary }} fontSize="small" />
-                    <Typography variant="body2" fontWeight={700} sx={{ color: CHAI_THEME.ink }}>
-                      Delivery Partner: {placedRider.name || 'Assigned'}
-                      {placedRider.phone ? ` • ${placedRider.phone}` : ''}
-                      {placedRider.vehicleNumber ? ` • ${placedRider.vehicleNumber}` : ''}
-                    </Typography>
-                  </Box>
-                )}
+                {renderOrderPaymentAndStatusAlert(placedOrder, storeConfig)}
               </Box>
 
-              <Stack direction="row" spacing={1} flexWrap="wrap">
+              <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
                 {isOrderWaitingForKitchenAcceptance(placedOrder) && (
                   <Button
                     size="small"
@@ -1128,17 +1705,19 @@ export default function CustomerStorefront() {
                     Add More to Bill
                   </Button>
                 )}
-                {placedOrder.paymentMethod === 'UPI' && placedOrder.paymentStatus !== 'Paid' && (
-                  <Button
-                    size="small"
-                    variant="contained"
-                    color="success"
-                    onClick={() => setUpiModalOpen(true)}
-                    sx={{ fontWeight: 700, borderRadius: 2 }}
-                  >
-                    UPI Details
-                  </Button>
-                )}
+                {placedOrder.paymentMethod === 'UPI' &&
+                  placedOrder.paymentStatus !== 'Paid' &&
+                  !isOrderRejected(placedOrder) && (
+                    <Button
+                      size="small"
+                      variant="contained"
+                      color="success"
+                      onClick={() => setUpiModalOpen(true)}
+                      sx={{ fontWeight: 700, borderRadius: 2 }}
+                    >
+                      UPI Details
+                    </Button>
+                  )}
                 <Button
                   size="small"
                   variant="outlined"
@@ -1152,6 +1731,16 @@ export default function CustomerStorefront() {
                 >
                   Bill
                 </Button>
+                {isOrderTerminal(placedOrder) && (
+                  <Button
+                    size="small"
+                    variant="text"
+                    onClick={dismissActiveOrder}
+                    sx={{ color: CHAI_THEME.inkMuted, fontWeight: 700 }}
+                  >
+                    Hatao
+                  </Button>
+                )}
               </Stack>
             </Stack>
           </Paper>
@@ -1167,6 +1756,7 @@ export default function CustomerStorefront() {
             borderRadius: 3,
             border: `1px solid ${CHAI_THEME.border}`,
             bgcolor: CHAI_THEME.surface,
+            scrollMarginTop: '80px',
           }}
         >
           <Stack spacing={2}>
@@ -1204,6 +1794,7 @@ export default function CustomerStorefront() {
                     sx={{
                       fontWeight: 700,
                       borderRadius: 2,
+                      flexShrink: 0,
                       bgcolor: active ? CHAI_THEME.primary : CHAI_THEME.surfaceWarm,
                       color: active ? '#FFFDF9' : CHAI_THEME.ink,
                       border: `1px solid ${active ? CHAI_THEME.primary : CHAI_THEME.border}`,
@@ -1239,7 +1830,7 @@ export default function CustomerStorefront() {
                 ))}
               </Stack>
 
-              <Stack direction="row" spacing={0.75} flexWrap="wrap">
+              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
                 {['ALL', 'Breakfast', 'Lunch', 'Dinner', 'Late Night'].map((sl) => {
                   const active = slotFilter === sl;
                   return (
@@ -1301,6 +1892,7 @@ export default function CustomerStorefront() {
                       borderRadius: 3.5,
                       bgcolor: CHAI_THEME.surface,
                       border: `1px solid ${CHAI_THEME.border}`,
+                      opacity: inStock ? 1 : 0.65,
                       transition: 'transform 0.18s ease, box-shadow 0.18s ease',
                       '&:hover': {
                         transform: 'translateY(-2px)',
@@ -1314,6 +1906,7 @@ export default function CustomerStorefront() {
                         height="165"
                         image={prod.image}
                         alt={prod.name}
+                        loading="lazy"
                         sx={{ objectFit: 'cover', borderBottom: `1px solid ${CHAI_THEME.border}` }}
                       />
                     )}
@@ -1421,9 +2014,11 @@ export default function CustomerStorefront() {
             <Typography variant="caption" sx={{ color: '#FDE68A' }}>
               {isMergingSameBill
                 ? `Adding to bill ${placedOrder.orderNumber}`
-                : meetsMinimumOrder
+                : !meetsMinimumOrder
+                ? `Add ₹${remainingForMinimum} more (Min ₹${MIN_ORDER_SUBTOTAL})`
+                : isKitchenAcceptingOrders
                 ? 'Ready to order'
-                : `Add ₹${remainingForMinimum} more (Min ₹${MIN_ORDER_SUBTOTAL})`}
+                : 'Kitchen band — order schedule karein'}
             </Typography>
           </Box>
           <Button
@@ -1560,7 +2155,7 @@ export default function CustomerStorefront() {
             sx={{ pb: 1.5, mb: 1.5, borderBottom: `1px solid ${CHAI_THEME.border}`, flexShrink: 0 }}
           >
             <Typography variant="h6" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
-              Your Chai Cart ({cart.reduce((sum, i) => sum + Number(i.qty || 1), 0)})
+              Your Chai Cart ({totalCartItems})
             </Typography>
             <Button
               size="small"
@@ -1579,62 +2174,65 @@ export default function CustomerStorefront() {
               </Typography>
             ) : (
               <Stack spacing={1.5}>
-                {cart.map((item, idx) => (
-                  <Paper
-                    key={item.lineKey || item._id || item.id || `${item.name}-${idx}`}
-                    elevation={0}
-                    sx={{
-                      p: 1.5,
-                      borderRadius: 2.5,
-                      bgcolor: CHAI_THEME.surface,
-                      border: `1px solid ${CHAI_THEME.border}`,
-                    }}
-                  >
-                    <Stack direction="row" justifyContent="space-between" alignItems="center">
-                      <Box sx={{ pr: 1 }}>
-                        <Typography variant="body2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
-                          {item.name} {item.variant ? `(${item.variant})` : ''}
-                        </Typography>
-                        {item.addOns?.length > 0 && (
-                          <Typography variant="caption" sx={{ color: CHAI_THEME.inkMuted }} display="block">
-                            Add-ons: {item.addOns.map((a) => a.name).join(', ')}
+                {cart.map((item, idx) => {
+                  const keyId = item.lineKey ?? item._id ?? item.id;
+                  return (
+                    <Paper
+                      key={keyId || `${item.name}-${idx}`}
+                      elevation={0}
+                      sx={{
+                        p: 1.5,
+                        borderRadius: 2.5,
+                        bgcolor: CHAI_THEME.surface,
+                        border: `1px solid ${CHAI_THEME.border}`,
+                      }}
+                    >
+                      <Stack direction="row" justifyContent="space-between" alignItems="center">
+                        <Box sx={{ pr: 1 }}>
+                          <Typography variant="body2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+                            {item.name} {item.variant ? `(${item.variant})` : ''}
                           </Typography>
-                        )}
-                        {item.note && (
-                          <Typography variant="caption" sx={{ color: CHAI_THEME.primary }} display="block">
-                            Note: {item.note}
+                          {item.addOns?.length > 0 && (
+                            <Typography variant="caption" sx={{ color: CHAI_THEME.inkMuted }} display="block">
+                              Add-ons: {item.addOns.map((a) => a.name).join(', ')}
+                            </Typography>
+                          )}
+                          {item.note && (
+                            <Typography variant="caption" sx={{ color: CHAI_THEME.primary }} display="block">
+                              Note: {item.note}
+                            </Typography>
+                          )}
+                          <Typography variant="body2" fontWeight={700} sx={{ mt: 0.5, color: CHAI_THEME.primary }}>
+                            ₹{Number(item.unitPrice ?? item.price ?? 0) * Number(item.qty || 1)}
                           </Typography>
-                        )}
-                        <Typography variant="body2" fontWeight={700} sx={{ mt: 0.5, color: CHAI_THEME.primary }}>
-                          ₹{Number(item.unitPrice ?? item.price ?? 0) * Number(item.qty || 1)}
-                        </Typography>
-                      </Box>
+                        </Box>
 
-                      <Stack
-                        direction="row"
-                        alignItems="center"
-                        spacing={0.5}
-                        sx={{
-                          bgcolor: CHAI_THEME.surfaceWarm,
-                          borderRadius: 2,
-                          border: `1px solid ${CHAI_THEME.border}`,
-                          px: 0.5,
-                          flexShrink: 0,
-                        }}
-                      >
-                        <IconButton size="small" onClick={() => updateCartQty(item.lineKey ?? item._id ?? item.id, -1)}>
-                          <Remove fontSize="small" />
-                        </IconButton>
-                        <Typography variant="body2" fontWeight={800} sx={{ px: 0.5 }}>
-                          {item.qty}
-                        </Typography>
-                        <IconButton size="small" onClick={() => updateCartQty(item.lineKey ?? item._id ?? item.id, 1)}>
-                          <Add fontSize="small" />
-                        </IconButton>
+                        <Stack
+                          direction="row"
+                          alignItems="center"
+                          spacing={0.5}
+                          sx={{
+                            bgcolor: CHAI_THEME.surfaceWarm,
+                            borderRadius: 2,
+                            border: `1px solid ${CHAI_THEME.border}`,
+                            px: 0.5,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <IconButton size="small" onClick={() => updateCartQty(keyId, -1)}>
+                            <Remove fontSize="small" />
+                          </IconButton>
+                          <Typography variant="body2" fontWeight={800} sx={{ px: 0.5 }}>
+                            {item.qty}
+                          </Typography>
+                          <IconButton size="small" onClick={() => updateCartQty(keyId, 1)}>
+                            <Add fontSize="small" />
+                          </IconButton>
+                        </Stack>
                       </Stack>
-                    </Stack>
-                  </Paper>
-                ))}
+                    </Paper>
+                  );
+                })}
               </Stack>
             )}
           </Box>
@@ -1652,7 +2250,7 @@ export default function CustomerStorefront() {
                 flexShrink: 0,
               }}
             >
-              {isBelowMinOrder && (
+              {!meetsMinimumOrder && (
                 <Paper
                   elevation={0}
                   sx={{
@@ -1664,7 +2262,18 @@ export default function CustomerStorefront() {
                   }}
                 >
                   <Typography variant="caption" fontWeight={800} sx={{ color: '#B91C1C' }}>
-                    ₹{MIN_ORDER_AMOUNT} se kam ka order accept nahi hota. ₹{amountShortForMinOrder} aur add karein.
+                    ₹{MIN_ORDER_SUBTOTAL} se kam ka order accept nahi hota. ₹{remainingForMinimum} aur add karein.
+                  </Typography>
+                </Paper>
+              )}
+
+              {mustSchedule && (
+                <Paper
+                  elevation={0}
+                  sx={{ p: 1.25, mb: 1.25, borderRadius: 2, bgcolor: '#FFFBEB', border: '1px solid #FCD34D' }}
+                >
+                  <Typography variant="caption" fontWeight={700} sx={{ color: '#92400E' }}>
+                    Kitchen abhi band hai — checkout par aap order schedule kar sakte hain.
                   </Typography>
                 </Paper>
               )}
@@ -1672,7 +2281,7 @@ export default function CustomerStorefront() {
               <Typography variant="caption" fontWeight={800} sx={{ color: CHAI_THEME.inkMuted }}>
                 Delivery Partner Tip
               </Typography>
-              <Stack direction="row" spacing={0.75} sx={{ my: 1 }} flexWrap="wrap">
+              <Stack direction="row" spacing={0.75} sx={{ my: 1 }} flexWrap="wrap" useFlexGap>
                 {TIP_PRESETS.map((amt) => (
                   <Chip
                     key={amt}
@@ -1701,9 +2310,9 @@ export default function CustomerStorefront() {
               <Button
                 fullWidth
                 variant="contained"
-                disabled={isBelowMinOrder}
+                disabled={!meetsMinimumOrder}
                 onClick={() => {
-                  if (isBelowMinOrder) return;
+                  if (!meetsMinimumOrder) return;
                   setCartOpen(false);
                   setCheckoutOpen(true);
                 }}
@@ -1715,8 +2324,8 @@ export default function CustomerStorefront() {
                   '&:hover': { bgcolor: CHAI_THEME.primaryHover },
                 }}
               >
-                {isBelowMinOrder
-                  ? `Add ₹${amountShortForMinOrder} more (Min ₹${MIN_ORDER_AMOUNT})`
+                {!meetsMinimumOrder
+                  ? `Add ₹${remainingForMinimum} more (Min ₹${MIN_ORDER_SUBTOTAL})`
                   : 'Proceed to Checkout'}
               </Button>
             </Box>
@@ -1724,65 +2333,120 @@ export default function CustomerStorefront() {
         </Box>
       </Drawer>
 
-      {/* Checkout Dialog */}
+      {/* Checkout Dialog (PaperProps as form keeps scroll & sticky footer intact) */}
       <Dialog
         open={checkoutOpen}
-        onClose={() => setCheckoutOpen(false)}
+        onClose={() => !placingOrder && setCheckoutOpen(false)}
         maxWidth="sm"
         fullWidth
-        PaperProps={{ sx: { borderRadius: 3, bgcolor: CHAI_THEME.surface } }}
+        PaperProps={{
+          component: 'form',
+          onSubmit: handlePlaceOrder,
+          noValidate: true,
+          sx: { borderRadius: 3, bgcolor: CHAI_THEME.surface },
+        }}
       >
-        <form onSubmit={handlePlaceOrder}>
-          <DialogTitle sx={{ fontWeight: 800, color: CHAI_THEME.ink }}>
-            {isMergingSameBill
-              ? `Add Items to Bill #${placedOrder.orderNumber}`
-              : 'Delivery & Payment Details'}
-          </DialogTitle>
-          <DialogContent dividers sx={{ borderColor: CHAI_THEME.border }}>
-            <Stack spacing={2}>
-              {!isMergingSameBill && (
-                <>
-                  <TextField
-                    required
-                    size="small"
-                    label="Full Name"
-                    value={customerForm.name}
-                    onChange={(e) => setCustomerForm((p) => ({ ...p, name: e.target.value }))}
-                  />
-                  <TextField
-                    required
-                    size="small"
-                    label="10-Digit Mobile Number"
-                    value={customerForm.phone}
-                    onChange={(e) => setCustomerForm((p) => ({ ...p, phone: e.target.value }))}
-                  />
-                  <TextField
-                    required
-                    multiline
-                    rows={2}
-                    size="small"
-                    label="Delivery Address"
-                    value={customerForm.address}
-                    onChange={(e) => setCustomerForm((p) => ({ ...p, address: e.target.value }))}
-                  />
-                  <TextField
-                    size="small"
-                    label="Area / Landmark"
-                    value={customerForm.area}
-                    onChange={(e) => setCustomerForm((p) => ({ ...p, area: e.target.value }))}
-                  />
-                </>
-              )}
+        <DialogTitle sx={{ fontWeight: 800, color: CHAI_THEME.ink }}>
+          {isMergingSameBill
+            ? `Add Items to Bill #${placedOrder.orderNumber}`
+            : 'Delivery & Payment Details'}
+        </DialogTitle>
+        <DialogContent dividers sx={{ borderColor: CHAI_THEME.border }}>
+          <Stack spacing={2}>
+            {!isMergingSameBill && (
+              <>
+                <TextField
+                  required
+                  size="small"
+                  label="Full Name"
+                  value={customerForm.name}
+                  onChange={(e) => setCustomerForm((p) => ({ ...p, name: e.target.value }))}
+                />
+                <TextField
+                  required
+                  size="small"
+                  label="10-Digit Mobile Number"
+                  value={customerForm.phone}
+                  inputProps={{ inputMode: 'numeric', maxLength: 10 }}
+                  onChange={(e) =>
+                    setCustomerForm((p) => ({ ...p, phone: sanitizePhone10(e.target.value) }))
+                  }
+                />
+                <TextField
+                  required
+                  multiline
+                  rows={2}
+                  size="small"
+                  label="Delivery Address"
+                  value={customerForm.address}
+                  onChange={(e) => setCustomerForm((p) => ({ ...p, address: e.target.value }))}
+                />
+                <TextField
+                  size="small"
+                  label="Area / Landmark"
+                  value={customerForm.area}
+                  onChange={(e) => setCustomerForm((p) => ({ ...p, area: e.target.value }))}
+                />
 
-              <TextField
-                size="small"
-                label="Cooking / Tea Instructions"
-                value={customerForm.cookingInstructions}
-                onChange={(e) =>
-                  setCustomerForm((p) => ({ ...p, cookingInstructions: e.target.value }))
-                }
-              />
+                {/* Delivery time: abhi ya schedule */}
+                <Box
+                  sx={{
+                    p: 1.5,
+                    borderRadius: 2.5,
+                    bgcolor: CHAI_THEME.surfaceWarm,
+                    border: `1px solid ${CHAI_THEME.border}`,
+                  }}
+                >
+                  <Typography variant="subtitle2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+                    Delivery Time
+                  </Typography>
+                  {mustSchedule ? (
+                    <Alert severity="warning" sx={{ mt: 1, borderRadius: 2, py: 0.25 }}>
+                      Kitchen abhi band hai. Neeche se apna delivery slot chunein.
+                    </Alert>
+                  ) : (
+                    <RadioGroup row value={scheduleMode} onChange={(e) => setScheduleMode(e.target.value)}>
+                      <FormControlLabel value="NOW" control={<Radio size="small" />} label="Abhi" />
+                      <FormControlLabel value="LATER" control={<Radio size="small" />} label="Schedule karein" />
+                    </RadioGroup>
+                  )}
+                  {isScheduledOrder && (
+                    <TextField
+                      select
+                      fullWidth
+                      size="small"
+                      label="Delivery Slot"
+                      value={scheduledSlot}
+                      onChange={(e) => setScheduledSlot(e.target.value)}
+                      sx={{ mt: 1.25, bgcolor: CHAI_THEME.surface }}
+                      helperText="Agar kitchen is time tak order accept nahi karta, toh order auto-cancel ho jayega."
+                    >
+                      {scheduleSlots.length === 0 && (
+                        <MenuItem disabled value="">
+                          Koi slot available nahi
+                        </MenuItem>
+                      )}
+                      {scheduleSlots.map((s) => (
+                        <MenuItem key={s.value} value={s.value}>
+                          {s.label}
+                        </MenuItem>
+                      ))}
+                    </TextField>
+                  )}
+                </Box>
+              </>
+            )}
 
+            <TextField
+              size="small"
+              label="Cooking / Tea Instructions"
+              value={customerForm.cookingInstructions}
+              onChange={(e) =>
+                setCustomerForm((p) => ({ ...p, cookingInstructions: e.target.value }))
+              }
+            />
+
+            <Box>
               <Stack direction="row" spacing={1}>
                 <TextField
                   size="small"
@@ -1799,6 +2463,7 @@ export default function CustomerStorefront() {
                   sx={{ flex: 1 }}
                 />
                 <Button
+                  type="button"
                   variant="outlined"
                   onClick={handleApplyCoupon}
                   sx={{ borderColor: CHAI_THEME.primary, color: CHAI_THEME.primary, fontWeight: 700 }}
@@ -1806,88 +2471,114 @@ export default function CustomerStorefront() {
                   Apply
                 </Button>
               </Stack>
-
-              <Box>
-                <Typography variant="subtitle2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
-                  Payment Method
-                </Typography>
-                <RadioGroup
-                  row
-                  value={customerForm.paymentMethod}
-                  onChange={(e) =>
-                    setCustomerForm((p) => ({ ...p, paymentMethod: e.target.value }))
-                  }
-                >
-                  <FormControlLabel value="UPI" control={<Radio size="small" />} label="UPI" />
-                  <FormControlLabel
-                    value="COD"
-                    control={<Radio size="small" />}
-                    label="Cash on Delivery"
+              {appliedCoupon && (
+                <Box sx={{ mt: 0.75 }}>
+                  <Chip
+                    size="small"
+                    color="success"
+                    label={`${appliedCoupon.code} • ₹${discountAmount} off`}
+                    onDelete={() => {
+                      setAppliedCoupon(null);
+                      setCouponCode('');
+                    }}
                   />
-                </RadioGroup>
-              </Box>
-
-              <Divider sx={{ borderColor: CHAI_THEME.border }} />
-
-              <Paper
-                elevation={0}
-                sx={{
-                  p: 1.75,
-                  borderRadius: 2.5,
-                  bgcolor: CHAI_THEME.surfaceWarm,
-                  border: `1px solid ${CHAI_THEME.border}`,
-                }}
-              >
-                <Stack spacing={0.5}>
-                  <Typography variant="body2">Subtotal: ₹{subtotal}</Typography>
-                  {discountAmount > 0 && (
-                    <Typography variant="body2" color="success.main" fontWeight={700}>
-                      Coupon Discount: -₹{discountAmount}
+                  {appliedCoupon.termsAndConditions && (
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+                      T&amp;C: {appliedCoupon.termsAndConditions}
                     </Typography>
                   )}
-                  <Typography variant="body2">
-                    Delivery Fee: {deliveryFee === 0 ? 'FREE' : `₹${deliveryFee}`}
-                  </Typography>
-                  <Typography variant="body2">Tax: ₹{taxAmount}</Typography>
-                  {cleanTip > 0 && <Typography variant="body2">Rider Tip: ₹{cleanTip}</Typography>}
-                  <Typography variant="subtitle1" fontWeight={800} sx={{ color: CHAI_THEME.primary, pt: 0.5 }}>
-                    Total Payable: ₹{grandTotal}
-                  </Typography>
-                </Stack>
-              </Paper>
-
-              {(customerForm.name || customerForm.phone || customerForm.address) && (
-                <Button
-                  size="small"
-                  variant="text"
-                  startIcon={<DeleteOutline />}
-                  onClick={handleClearSavedProfile}
-                  sx={{ color: CHAI_THEME.inkMuted, alignSelf: 'flex-start' }}
-                >
-                  Clear Saved Customer Details
-                </Button>
+                </Box>
               )}
-            </Stack>
-          </DialogContent>
-          <DialogActions sx={{ p: 2 }}>
-            <Button onClick={() => setCheckoutOpen(false)} sx={{ color: CHAI_THEME.inkMuted }}>
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              variant="contained"
-              disabled={placingOrder}
+            </Box>
+
+            <Box>
+              <Typography variant="subtitle2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+                Payment Method
+              </Typography>
+              <RadioGroup
+                row
+                value={customerForm.paymentMethod}
+                onChange={(e) =>
+                  setCustomerForm((p) => ({ ...p, paymentMethod: e.target.value }))
+                }
+              >
+                <FormControlLabel value="UPI" control={<Radio size="small" />} label="UPI" />
+                <FormControlLabel
+                  value="COD"
+                  control={<Radio size="small" />}
+                  label="Cash on Delivery"
+                />
+              </RadioGroup>
+            </Box>
+
+            <Divider sx={{ borderColor: CHAI_THEME.border }} />
+
+            <Paper
+              elevation={0}
               sx={{
-                bgcolor: CHAI_THEME.primary,
-                fontWeight: 800,
-                borderRadius: 2,
-                '&:hover': { bgcolor: CHAI_THEME.primaryHover },
+                p: 1.75,
+                borderRadius: 2.5,
+                bgcolor: CHAI_THEME.surfaceWarm,
+                border: `1px solid ${CHAI_THEME.border}`,
               }}
             >
-              {placingOrder ? 'Placing Order...' : `Place Order (₹${grandTotal})`}
-            </Button>
-          </DialogActions>
-        </form>
+              <Stack spacing={0.5}>
+                <Typography variant="body2">Subtotal: ₹{subtotal}</Typography>
+                {discountAmount > 0 && (
+                  <Typography variant="body2" color="success.main" fontWeight={700}>
+                    Coupon Discount: -₹{discountAmount}
+                  </Typography>
+                )}
+                <Typography variant="body2">
+                  Delivery Fee: {deliveryFee === 0 ? 'FREE' : `₹${deliveryFee}`}
+                </Typography>
+                <Typography variant="body2">Tax: ₹{taxAmount}</Typography>
+                {cleanTip > 0 && <Typography variant="body2">Rider Tip: ₹{cleanTip}</Typography>}
+                <Typography variant="subtitle1" fontWeight={800} sx={{ color: CHAI_THEME.primary, pt: 0.5 }}>
+                  Total Payable: ₹{grandTotal}
+                </Typography>
+              </Stack>
+            </Paper>
+
+            {(customerForm.name || customerForm.phone || customerForm.address) && (
+              <Button
+                type="button"
+                size="small"
+                variant="text"
+                startIcon={<DeleteOutline />}
+                onClick={handleClearSavedProfile}
+                sx={{ color: CHAI_THEME.inkMuted, alignSelf: 'flex-start' }}
+              >
+                Clear Saved Customer Details
+              </Button>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions sx={{ p: 2 }}>
+          <Button
+            type="button"
+            disabled={placingOrder}
+            onClick={() => setCheckoutOpen(false)}
+            sx={{ color: CHAI_THEME.inkMuted }}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="contained"
+            disabled={placingOrder || (isScheduledOrder && !scheduledSlot)}
+            sx={{
+              bgcolor: CHAI_THEME.primary,
+              fontWeight: 800,
+              borderRadius: 2,
+              '&:hover': { bgcolor: CHAI_THEME.primaryHover },
+            }}
+          >
+            {placingOrder
+              ? 'Please wait...'
+              : `${isScheduledOrder ? 'Schedule Order' : 'Place Order'} (₹${grandTotal})`}
+          </Button>
+        </DialogActions>
       </Dialog>
 
       {/* Track Order Dialog */}
@@ -1939,6 +2630,8 @@ export default function CustomerStorefront() {
                 Total: <strong>₹{trackedOrder.totalAmount}</strong> ({trackedOrder.paymentMethod})
               </Typography>
 
+              <OrderLiveInfo order={trackedOrder} storeConfig={storeConfig} />
+
               {renderOrderPaymentAndStatusAlert(trackedOrder, storeConfig)}
 
               <CustomerOrderTrackerBox
@@ -1946,7 +2639,7 @@ export default function CustomerStorefront() {
                 onOrderLiveUpdate={handleTrackedOrderLiveUpdate}
               />
 
-              {trackedRider && (trackedRider.name || trackedRider.phone) && (
+              {trackedRider && (trackedRider.name || trackedRider.phone) && !isOrderDispatched(trackedOrder) && (
                 <Typography variant="body2" sx={{ mt: 1, fontWeight: 700, color: CHAI_THEME.ink }}>
                   Rider: {trackedRider.name || 'Assigned'}{' '}
                   {trackedRider.phone ? `(${trackedRider.phone})` : ''}
@@ -1956,6 +2649,9 @@ export default function CustomerStorefront() {
           )}
         </DialogContent>
         <DialogActions sx={{ p: 1.5 }}>
+          <Button component={Link} to="/orders" sx={{ color: CHAI_THEME.primary, fontWeight: 700 }}>
+            Order History
+          </Button>
           <Button onClick={() => setTrackOpen(false)} sx={{ color: CHAI_THEME.inkMuted }}>
             Close
           </Button>
@@ -1967,15 +2663,13 @@ export default function CustomerStorefront() {
         <DirectUpiPaymentModal
           open={upiModalOpen}
           onClose={() => setUpiModalOpen(false)}
+          onPayLaterCod={handlePayLaterSwitchToCod}
           order={placedOrder}
           amount={placedOrder?.totalAmount ?? grandTotal ?? 0}
-          storeConfig={storeConfig}
-          paymentRef={upiPaymentRef}
-          onChangePaymentRef={setUpiPaymentRef}
-          customerUpiId={customerUpiId}
-          onChangeCustomerUpiId={setCustomerUpiId}
+          upiId={storeConfig?.upiId}
+          payeeName={storeConfig?.storeName || storeConfig?.businessName || 'Indori Tea Night'}
           submitting={confirmingPayment}
-          onConfirmPaid={(refVal, upiVal) =>
+          onConfirmPaid={({ paymentRef: refVal, customerUpiId: upiVal }) =>
             handleConfirmUpiPaid(placedOrder, { paymentRef: refVal, upiIdValue: upiVal })
           }
         />
@@ -1994,8 +2688,12 @@ export default function CustomerStorefront() {
 
       <Snackbar
         open={toast.open}
-        autoHideDuration={4000}
-        onClose={() => setToast((t) => ({ ...t, open: false }))}
+        autoHideDuration={4500}
+        anchorOrigin={{ vertical: 'top', horizontal: 'center' }}
+        onClose={(_, reason) => {
+          if (reason === 'clickaway') return;
+          setToast((t) => ({ ...t, open: false }));
+        }}
       >
         <Alert severity={toast.severity || 'info'} variant="filled" sx={{ width: '100%' }}>
           {toast.message}
@@ -2012,3 +2710,4 @@ export default function CustomerStorefront() {
     </Box>
   );
 }
+

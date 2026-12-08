@@ -15,7 +15,8 @@ import {
   setStoredUser,
 } from './services/api';
 
-// Code-split Admin ERP so customer storefront (/) loads fast without heavy ERP bundle
+// Code-split secondary routes so storefront (/) loads fast
+const CustomerOrdersPage = lazy(() => import('./pages/CustomerOrdersPage'));
 const AdminLogin = lazy(() => import('./pages/AdminLogin'));
 const AdminDashboardPanel = lazy(() => import('./pages/admin/AdminDashboardPanel'));
 
@@ -102,6 +103,9 @@ export default function App() {
           <Routes>
             {/* Dedicated Customer Ordering Storefront */}
             <Route path="/" element={<CustomerStorefront />} />
+
+            {/* Customer Order History & Live Tracker */}
+            <Route path="/orders" element={<CustomerOrdersPage />} />
 
             {/* Dedicated Delivery Partner Portal */}
             <Route path="/delivery-partner" element={<DeliveryPartnerDashboard />} />

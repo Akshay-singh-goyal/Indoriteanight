@@ -42,6 +42,7 @@ import { erpApi, socket, connectSocket, setToken, setStoredUser } from '../../se
 import { playOrderAlertSound } from '../../utils/soundAlert';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import { exportRowsToCsv, exportPrintablePdf } from '../../utils/exportReports';
+import AdminStoreSettingsPage from './AdminStoreSettingsPage';
 
 import {
   DRAWER_WIDTH,
@@ -70,6 +71,17 @@ import {
   NotificationsTab,
   SupportTab,
 } from './IntegrationsNotificationsSupportTab';
+
+const DEFAULT_DELIVERY_MODAL = {
+  open: false,
+  order: null,
+  mode: 'Self Delivery',
+  partnerId: '',
+  partnerName: '',
+  partnerPhone: '',
+  deliveryCharge: 30,
+  rejectionInfo: '',
+};
 
 export default function AdminDashboardPanel({ adminUser, onLogout }) {
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -137,16 +149,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
   // Order detail & action modals
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [rejectModal, setRejectModal] = useState({ open: false, order: null, reason: '' });
-  const [deliveryModal, setDeliveryModal] = useState({
-    open: false,
-    order: null,
-    mode: 'Self Delivery',
-    partnerId: '',
-    partnerName: '',
-    partnerPhone: '',
-    deliveryCharge: 30,
-    rejectionInfo: '',
-  });
+  const [deliveryModal, setDeliveryModal] = useState(DEFAULT_DELIVERY_MODAL);
   const [autoReassignOnReject, setAutoReassignOnReject] = useState(true);
   const [rejectedRidersByOrder, setRejectedRidersByOrder] = useState({});
 
@@ -239,6 +242,8 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     minOrderValue: 199,
     maxDiscount: 100,
     firstOrderOnly: false,
+    oneTimePerUser: true,
+    termsAndConditions: '',
     usageLimit: 100,
     expiryDate: '',
   });
@@ -255,11 +260,23 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
   }, []);
 
   const effectiveRole = adminUser?.role || 'Super-Admin';
-  const effectivePermissions = adminUser?.permissions || [];
+  const effectivePermissions = useMemo(
+    () => adminUser?.permissions || [],
+    [adminUser?.permissions]
+  );
 
   const visibleNavItems = useMemo(() => {
     return NAV_ITEMS.filter((item) => canAccessTab(effectiveRole, item.id, effectivePermissions));
   }, [effectiveRole, effectivePermissions]);
+
+  // Ensure activeTab is always permitted for the current user's role/permissions
+  useEffect(() => {
+    if (visibleNavItems.length === 0) return;
+    const isAllowed = visibleNavItems.some((item) => item.id === activeTab);
+    if (!isAllowed) {
+      setActiveTab(visibleNavItems[0].id);
+    }
+  }, [visibleNavItems, activeTab]);
 
   const assignableRoles = useMemo(() => {
     const canAssignSuper = isSuperAdminRole(effectiveRole);
@@ -280,12 +297,14 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     [deliveryPartners]
   );
 
-  // Refs for latest state inside socket listeners
+  // Refs for latest state inside socket listeners (prevents tearing down socket on UI state changes)
   const deliveryPartnersRef = useRef(deliveryPartners);
   const rejectedRidersByOrderRef = useRef(rejectedRidersByOrder);
   const autoReassignOnRejectRef = useRef(autoReassignOnReject);
   const ordersRef = useRef(orders);
+  const soundEnabledRef = useRef(soundEnabled);
   const handledRejectionKeysRef = useRef(new Set());
+  const refreshTimerRef = useRef(null);
 
   useEffect(() => {
     deliveryPartnersRef.current = deliveryPartners;
@@ -304,17 +323,34 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
   }, [orders]);
 
   useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
     const timer = setInterval(() => setNowTick(Date.now()), 15000);
     return () => clearInterval(timer);
   }, []);
 
   const fetchAllData = useCallback(
     async (silent = false) => {
+      const isCustom = dateFilter === 'custom';
+      const hasValidCustomDates =
+        !isCustom ||
+        (Boolean(customRange.startDate) &&
+          Boolean(customRange.endDate) &&
+          customRange.startDate <= customRange.endDate);
+
+      if (isCustom && customRange.startDate && customRange.endDate && customRange.startDate > customRange.endDate) {
+        if (!silent) {
+          showToast('warning', 'Start Date cannot be after End Date.');
+        }
+      }
+
       if (!silent) setLoading(true);
       try {
         const rangeParams = {
           range: dateFilter,
-          ...(dateFilter === 'custom'
+          ...(isCustom
             ? { startDate: customRange.startDate, endDate: customRange.endDate }
             : {}),
         };
@@ -336,7 +372,9 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           notifRes,
           setRes,
         ] = await Promise.all([
-          erpApi?.getDashboard?.(rangeParams).catch(() => null),
+          hasValidCustomDates
+            ? erpApi?.getDashboard?.(rangeParams).catch(() => null)
+            : Promise.resolve(null),
           erpApi?.getOrders?.({ limit: 150 }).catch(() => null),
           erpApi?.getMenu?.({ includeUnavailable: true }).catch(() => null),
           erpApi?.getInventory?.().catch(() => null),
@@ -346,8 +384,12 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           deliverySystemApi.getNotices().catch(() => null),
           erpApi?.getSuppliers?.().catch(() => null),
           erpApi?.getCoupons?.().catch(() => null),
-          erpApi?.getFinance?.(rangeParams).catch(() => null),
-          erpApi?.getReports?.(rangeParams).catch(() => null),
+          hasValidCustomDates
+            ? erpApi?.getFinance?.(rangeParams).catch(() => null)
+            : Promise.resolve(null),
+          hasValidCustomDates
+            ? erpApi?.getReports?.(rangeParams).catch(() => null)
+            : Promise.resolve(null),
           erpApi?.getIntegrations?.().catch(() => null),
           erpApi?.getNotifications?.().catch(() => null),
           erpApi?.getStoreSettings?.().catch(() => null),
@@ -401,6 +443,22 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     [dateFilter, customRange, showToast]
   );
 
+  const fetchAllDataRef = useRef(fetchAllData);
+  useEffect(() => {
+    fetchAllDataRef.current = fetchAllData;
+  }, [fetchAllData]);
+
+  // Debounced background sync for socket bursts
+  const scheduleSilentRefresh = useCallback(() => {
+    if (refreshTimerRef.current) {
+      clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      fetchAllDataRef.current?.(true);
+    }, 600);
+  }, []);
+
   useEffect(() => {
     fetchAllData(false);
   }, [fetchAllData]);
@@ -436,15 +494,26 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     const currentName = getOrderAssignedRiderName(ord);
     const currentPhone = getOrderAssignedRiderPhone(ord);
 
+    const isCurrentRejected =
+      isOrderDeliveryRejected(ord) ||
+      prevRejected.some(
+        (r) =>
+          (r.id && currentId && r.id === currentId) ||
+          (r.name && currentName && r.name.toLowerCase() === currentName.toLowerCase())
+      );
+
+    const useCandidate = Boolean(rejectionInfo) || isCurrentRejected;
+    const nextCandidateId = String(nextCandidate?._id || nextCandidate?.id || '');
+
     setDeliveryModal({
       open: true,
       order: ord,
       mode: ord.delivery?.mode || 'Self Delivery',
-      partnerId: rejectionInfo ? String(nextCandidate?._id || '') : currentId || String(nextCandidate?._id || ''),
-      partnerName: rejectionInfo
+      partnerId: useCandidate ? nextCandidateId : currentId || nextCandidateId,
+      partnerName: useCandidate
         ? nextCandidate?.name || ''
         : currentName || nextCandidate?.name || '',
-      partnerPhone: rejectionInfo
+      partnerPhone: useCandidate
         ? nextCandidate?.phone || ''
         : currentPhone || nextCandidate?.phone || '',
       deliveryCharge: ord.riderPayout ?? ord.deliveryFee ?? 30,
@@ -459,7 +528,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
   }, []);
 
   const handleDeliveryRejectedFallback = useCallback(
-    async (ord, rejectedPartnerName, rejectedPartnerId, reason) => {
+    async (ord, rejectedPartnerName, rejectedPartnerId, reason, eventTimestamp = '') => {
       if (!ord?._id) return;
 
       const rejectLog = getLastRejectionLog(ord);
@@ -468,7 +537,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
       const rReason = reason || rejectLog?.note || '';
 
       const rejectionKey = `${ord._id}::${rId || rName}::${
-        rejectLog?.timestamp || ord.updatedAt || ''
+        eventTimestamp || rejectLog?.timestamp || ord.updatedAt || ''
       }`;
       if (handledRejectionKeysRef.current.has(rejectionKey)) return;
       handledRejectionKeysRef.current.add(rejectionKey);
@@ -484,7 +553,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
         [ord._id]: updatedRejectedForOrder,
       }));
 
-      if (soundEnabled && typeof playOrderAlertSound === 'function') {
+      if (soundEnabledRef.current && typeof playOrderAlertSound === 'function') {
         playOrderAlertSound('warning');
       }
 
@@ -520,7 +589,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
             'warning',
             `${rejectSummary} Dusra ONLINE partner "${nextOnlinePartner.name}" auto-assign kar diya gaya!`
           );
-          await fetchAllData(true);
+          scheduleSilentRefresh();
           return;
         } catch (err) {
           showToast('error', `Auto-reassign fail hua: ${err?.message || 'Manual assign karein'}`);
@@ -531,8 +600,13 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
       openDeliveryAssignModal(ord, rejectSummary);
     },
-    [soundEnabled, fetchAllData, openDeliveryAssignModal, showToast]
+    [scheduleSilentRefresh, openDeliveryAssignModal, showToast]
   );
+
+  const handleDeliveryRejectedFallbackRef = useRef(handleDeliveryRejectedFallback);
+  useEffect(() => {
+    handleDeliveryRejectedFallbackRef.current = handleDeliveryRejectedFallback;
+  }, [handleDeliveryRejectedFallback]);
 
   useEffect(() => {
     if (!socket || !connectSocket) return;
@@ -541,26 +615,31 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     const onOrderCreated = (newOrder) => {
       if (!newOrder) return;
       setOrders((prev) => (prev.some((o) => o._id === newOrder._id) ? prev : [newOrder, ...prev]));
-      if (soundEnabled && typeof playOrderAlertSound === 'function') {
+      if (soundEnabledRef.current && typeof playOrderAlertSound === 'function') {
         playOrderAlertSound('new_order');
       }
       showToast('info', `New order ${newOrder.orderNumber} from ${newOrder.source}!`);
-      fetchAllData(true);
+      scheduleSilentRefresh();
     };
 
     const onOrderUpdated = (updated) => {
-      if (!updated) return;
-      setOrders((prev) => prev.map((o) => (o._id === updated._id ? updated : o)));
+      if (!updated?._id) return;
+      setOrders((prev) =>
+        prev.some((o) => o._id === updated._id)
+          ? prev.map((o) => (o._id === updated._id ? updated : o))
+          : [updated, ...prev]
+      );
       if (isOrderDeliveryRejected(updated)) {
         const rejectLog = getLastRejectionLog(updated);
-        handleDeliveryRejectedFallback(
+        handleDeliveryRejectedFallbackRef.current?.(
           updated,
           rejectLog?.partnerName,
           rejectLog?.partnerId,
-          rejectLog?.note
+          rejectLog?.note,
+          rejectLog?.timestamp || updated.updatedAt
         );
       }
-      fetchAllData(true);
+      scheduleSilentRefresh();
     };
 
     // Matches backend: io.emit('delivery:stage_updated', { orderId, orderNumber, stage, label, order, partner })
@@ -570,27 +649,32 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
         payload.order ||
         ordersRef.current.find((o) => String(o._id) === String(payload.orderId));
 
-      if (payload.order) {
+      if (payload.order?._id) {
         setOrders((prev) =>
-          prev.map((o) => (o._id === payload.order._id ? payload.order : o))
+          prev.some((o) => o._id === payload.order._id)
+            ? prev.map((o) => (o._id === payload.order._id ? payload.order : o))
+            : [payload.order, ...prev]
         );
       }
-      if (payload.partner) {
+      if (payload.partner?._id) {
         setRegisteredPartners((prev) => {
           const exists = prev.some((p) => String(p._id) === String(payload.partner._id));
           return exists
-            ? prev.map((p) => (String(p._id) === String(payload.partner._id) ? payload.partner : p))
+            ? prev.map((p) =>
+                String(p._id) === String(payload.partner._id) ? payload.partner : p
+              )
             : [payload.partner, ...prev];
         });
       }
 
       if (payload.stage === 'Rejected' && ord) {
         const rejectLog = getLastRejectionLog(ord);
-        handleDeliveryRejectedFallback(
+        handleDeliveryRejectedFallbackRef.current?.(
           ord,
           payload.partner?.name || rejectLog?.partnerName,
           payload.partner?._id || rejectLog?.partnerId,
-          rejectLog?.note
+          rejectLog?.note,
+          payload.timestamp || rejectLog?.timestamp
         );
       } else if (payload.stage) {
         showToast(
@@ -632,15 +716,24 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
     const onNotificationNew = (notif) => {
       if (!notif) return;
-      setNotifications((prev) => [notif, ...prev]);
-      if ((notif.severity === 'warning' || notif.severity === 'error') && soundEnabled) {
+      setNotifications((prev) =>
+        notif._id && prev.some((n) => n._id === notif._id) ? prev : [notif, ...prev]
+      );
+      if ((notif.severity === 'warning' || notif.severity === 'error') && soundEnabledRef.current) {
         playOrderAlertSound?.('warning');
       }
     };
 
     const onStoreUpdated = (updatedSettings) => {
       if (updatedSettings) {
-        setSettings((prev) => ({ ...prev, ...updatedSettings }));
+        setSettings((prev) => ({
+          ...prev,
+          ...updatedSettings,
+          nightOps: {
+            ...(prev.nightOps || {}),
+            ...(updatedSettings.nightOps || {}),
+          },
+        }));
       }
     };
 
@@ -654,6 +747,10 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
     socket.on('store:updated', onStoreUpdated);
 
     return () => {
+      if (refreshTimerRef.current) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       socket.off('order:created', onOrderCreated);
       socket.off('order:updated', onOrderUpdated);
       socket.off('orders:updated', onOrderUpdated);
@@ -663,7 +760,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
       socket.off('notification:new', onNotificationNew);
       socket.off('store:updated', onStoreUpdated);
     };
-  }, [soundEnabled, fetchAllData, showToast, handleDeliveryRejectedFallback]);
+  }, [showToast, scheduleSilentRefresh]);
 
   const handleVerifyOrderPayment = async (ord) => {
     if (!ord?._id) return;
@@ -718,16 +815,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
         setOrders((prev) => prev.map((o) => (o._id === targetOrder._id ? res.order : o)));
       }
       showToast('success', `${partner.name} ko order ${targetOrder.orderNumber} assign ho gaya!`);
-      setDeliveryModal({
-        open: false,
-        order: null,
-        mode: 'Self Delivery',
-        partnerId: '',
-        partnerName: '',
-        partnerPhone: '',
-        deliveryCharge: 30,
-        rejectionInfo: '',
-      });
+      setDeliveryModal(DEFAULT_DELIVERY_MODAL);
       await fetchAllData(true);
     } catch (err) {
       showToast('error', err?.message || 'Failed to assign delivery partner.');
@@ -735,9 +823,15 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
   };
 
   const handleAssignDelivery = async (e) => {
-    e.preventDefault();
+    e?.preventDefault?.();
     if (!deliveryModal.order) return;
     const targetOrder = deliveryModal.order;
+    const trimmedName = deliveryModal.partnerName.trim();
+
+    if (deliveryModal.mode === 'Self Delivery' && !deliveryModal.partnerId && !trimmedName) {
+      showToast('error', 'Kripya delivery partner select karein ya naam bharein.');
+      return;
+    }
 
     try {
       if (deliveryModal.mode === 'Self Delivery' && deliveryModal.partnerId) {
@@ -752,22 +846,13 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
       } else {
         await erpApi?.assignDelivery?.(targetOrder._id, {
           mode: deliveryModal.mode,
-          partnerName: deliveryModal.partnerName.trim() || 'Third-Party Rider',
+          partnerName: trimmedName || 'Third-Party Rider',
           partnerPhone: deliveryModal.partnerPhone.trim(),
           deliveryCharge: Number(deliveryModal.deliveryCharge) || 0,
         });
       }
       showToast('success', 'Delivery assignment saved.');
-      setDeliveryModal({
-        open: false,
-        order: null,
-        mode: 'Self Delivery',
-        partnerId: '',
-        partnerName: '',
-        partnerPhone: '',
-        deliveryCharge: 30,
-        rejectionInfo: '',
-      });
+      setDeliveryModal(DEFAULT_DELIVERY_MODAL);
       await fetchAllData(true);
     } catch (err) {
       showToast('error', err?.message || 'Failed to assign delivery.');
@@ -857,7 +942,12 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
       .filter((x) => x.name);
 
   const handleSaveProduct = async (e) => {
-    e.preventDefault();
+    e?.preventDefault?.();
+    if (!productModal.name.trim()) {
+      showToast('error', 'Product name is required.');
+      return;
+    }
+
     const payload = {
       name: productModal.name.trim(),
       image: productModal.image.trim(),
@@ -898,7 +988,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
   };
 
   const handleSaveSettings = async (e) => {
-    e.preventDefault();
+    e?.preventDefault?.();
     if (!settings || savingSettings) return;
     setSavingSettings(true);
     try {
@@ -910,7 +1000,11 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
       };
       const res = await erpApi?.updateStoreSettings?.(payload);
       if (res?.settings) {
-        setSettings((prev) => ({ ...prev, ...res.settings }));
+        setSettings((prev) => ({
+          ...prev,
+          ...res.settings,
+          nightOps: { ...(prev.nightOps || {}), ...(res.settings.nightOps || {}) },
+        }));
       }
       showToast('success', 'Kitchen settings saved to database.');
       await fetchAllData(true);
@@ -937,7 +1031,30 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
   const PAGE_SIZE = 10;
   const totalOrderPages = Math.max(1, Math.ceil(filteredOrders.length / PAGE_SIZE));
-  const paginatedOrders = filteredOrders.slice((orderPage - 1) * PAGE_SIZE, orderPage * PAGE_SIZE);
+
+  // Reset pagination to page 1 when filters/search change
+  useEffect(() => {
+    setOrderPage(1);
+  }, [orderSourceFilter, orderStatusFilter, orderSearch]);
+
+  // Clamp orderPage if total pages shrink
+  useEffect(() => {
+    if (orderPage > totalOrderPages) {
+      setOrderPage(totalOrderPages);
+    }
+  }, [orderPage, totalOrderPages]);
+
+  const safeOrderPage = Math.min(orderPage, totalOrderPages);
+  const paginatedOrders = filteredOrders.slice(
+    (safeOrderPage - 1) * PAGE_SIZE,
+    safeOrderPage * PAGE_SIZE
+  );
+
+  // Keep selectedOrder synced with live order updates
+  const activeSelectedOrder = useMemo(() => {
+    if (!selectedOrder) return null;
+    return orders.find((o) => o._id === selectedOrder._id) || selectedOrder;
+  }, [selectedOrder, orders]);
 
   const kdsData = useMemo(() => {
     const active = orders.filter(
@@ -997,6 +1114,8 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
       : [];
     return [...fromState, ...fromLogs];
   }, [deliveryModal.order, rejectedRidersByOrder]);
+
+  const canRenderCurrentTab = canAccessTab(effectiveRole, activeTab, effectivePermissions);
 
   const drawerContent = (
     <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', bgcolor: '#ffffff' }}>
@@ -1222,7 +1341,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
         }}
       >
         {/* Global Date Range Filter Bar for Analytics Tabs */}
-        {['dashboard', 'finance', 'reports'].includes(activeTab) && (
+        {canRenderCurrentTab && ['dashboard', 'finance', 'reports'].includes(activeTab) && (
           <Paper
             className="ck-card no-print"
             sx={{
@@ -1277,11 +1396,15 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           </Paper>
         )}
 
-        {activeTab === 'dashboard' && (
+        {!canRenderCurrentTab && (
+          <Alert severity="warning">You do not have permission to view this section.</Alert>
+        )}
+
+        {canRenderCurrentTab && activeTab === 'dashboard' && (
           <DashboardTab dashboardData={dashboardData} kpis={kpis} orders={orders} />
         )}
 
-        {activeTab === 'orders' && (
+        {canRenderCurrentTab && activeTab === 'orders' && (
           <LiveOrdersTab
             orderSourceFilter={orderSourceFilter}
             setOrderSourceFilter={setOrderSourceFilter}
@@ -1289,7 +1412,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
             setOrderStatusFilter={setOrderStatusFilter}
             orderSearch={orderSearch}
             setOrderSearch={setOrderSearch}
-            orderPage={orderPage}
+            orderPage={safeOrderPage}
             setOrderPage={setOrderPage}
             totalOrderPages={totalOrderPages}
             paginatedOrders={paginatedOrders}
@@ -1303,7 +1426,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'kds' && (
+        {canRenderCurrentTab && activeTab === 'kds' && (
           <KdsTab
             kdsData={kdsData}
             nowTick={nowTick}
@@ -1311,7 +1434,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'menu' && (
+        {canRenderCurrentTab && activeTab === 'menu' && (
           <MenuManagementTab
             categories={categories}
             products={products}
@@ -1332,7 +1455,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'inventory' && (
+        {canRenderCurrentTab && activeTab === 'inventory' && (
           <InventoryTab
             invSubTab={invSubTab}
             setInvSubTab={setInvSubTab}
@@ -1355,7 +1478,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'night_ops' && (
+        {canRenderCurrentTab && activeTab === 'night_ops' && (
           <NightOpsTab
             settings={settings}
             setSettings={setSettings}
@@ -1367,7 +1490,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'customers' && (
+        {canRenderCurrentTab && activeTab === 'customers' && (
           <CustomersTab
             customers={customers}
             customerForm={customerForm}
@@ -1378,7 +1501,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'delivery' && (
+        {canRenderCurrentTab && activeTab === 'delivery' && (
           <DeliveryManagementTab
             orders={orders}
             deliveryPartners={deliveryPartners}
@@ -1392,7 +1515,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'staff' && (
+        {canRenderCurrentTab && activeTab === 'staff' && (
           <StaffTab
             employees={employees}
             employeeForm={employeeForm}
@@ -1405,7 +1528,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'suppliers' && (
+        {canRenderCurrentTab && activeTab === 'suppliers' && (
           <SuppliersTab
             suppliers={suppliers}
             supplierForm={supplierForm}
@@ -1416,7 +1539,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'coupons' && (
+        {canRenderCurrentTab && activeTab === 'coupons' && (
           <CouponsTab
             coupons={coupons}
             couponForm={couponForm}
@@ -1427,7 +1550,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'finance' && (
+        {canRenderCurrentTab && activeTab === 'finance' && (
           <FinanceTab
             financeData={financeData}
             expenseForm={expenseForm}
@@ -1438,7 +1561,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'reports' && (
+        {canRenderCurrentTab && activeTab === 'reports' && (
           <ReportsTab
             reportsData={reportsData}
             financeData={financeData}
@@ -1449,7 +1572,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'integrations' && (
+        {canRenderCurrentTab && activeTab === 'integrations' && (
           <IntegrationsTab
             integrations={integrations}
             erpApi={erpApi}
@@ -1458,7 +1581,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'notifications' && (
+        {canRenderCurrentTab && activeTab === 'notifications' && (
           <NotificationsTab
             notifications={notifications}
             unreadNotificationsCount={unreadNotificationsCount}
@@ -1467,7 +1590,11 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'support' && (
+        {canRenderCurrentTab && activeTab === 'store_settings' && (
+          <AdminStoreSettingsPage erpApi={erpApi} fetchAllData={fetchAllData} />
+        )}
+
+        {canRenderCurrentTab && activeTab === 'support' && (
           <SupportTab
             socket={socket}
             adminUser={adminUser}
@@ -1476,7 +1603,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
           />
         )}
 
-        {activeTab === 'settings' && (
+        {canRenderCurrentTab && activeTab === 'settings' && (
           <SettingsTab
             settings={settings}
             setSettings={setSettings}
@@ -1488,57 +1615,60 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
       {/* Order Details Modal */}
       <Dialog
-        open={Boolean(selectedOrder)}
+        open={Boolean(activeSelectedOrder)}
         onClose={() => setSelectedOrder(null)}
         maxWidth="sm"
         fullWidth
       >
-        <DialogTitle sx={{ fontWeight: 800 }}>Order {selectedOrder?.orderNumber}</DialogTitle>
+        <DialogTitle sx={{ fontWeight: 800 }}>
+          Order {activeSelectedOrder?.orderNumber}
+        </DialogTitle>
         <DialogContent dividers>
-          {selectedOrder && (
+          {activeSelectedOrder && (
             <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
               <Typography variant="body2">
-                <strong>Source:</strong> {selectedOrder.source}
+                <strong>Source:</strong> {activeSelectedOrder.source}
               </Typography>
               <Typography variant="body2">
-                <strong>Status:</strong> {selectedOrder.status}
+                <strong>Status:</strong> {activeSelectedOrder.status}
               </Typography>
               <Typography variant="body2">
-                <strong>Customer:</strong> {selectedOrder.customerSnapshot?.name} (
-                {selectedOrder.customerSnapshot?.phone})
+                <strong>Customer:</strong> {activeSelectedOrder.customerSnapshot?.name} (
+                {activeSelectedOrder.customerSnapshot?.phone})
               </Typography>
               <Typography variant="body2">
-                <strong>Address:</strong> {selectedOrder.customerSnapshot?.address}
+                <strong>Address:</strong> {activeSelectedOrder.customerSnapshot?.address}
               </Typography>
               <Typography variant="body2">
-                <strong>Total Amount:</strong> ₹{selectedOrder.totalAmount} (
-                {selectedOrder.paymentMethod} • {selectedOrder.paymentStatus})
+                <strong>Total Amount:</strong> ₹{activeSelectedOrder.totalAmount} (
+                {activeSelectedOrder.paymentMethod} • {activeSelectedOrder.paymentStatus})
               </Typography>
               <Divider sx={{ my: 1 }} />
               <Typography variant="subtitle2" fontWeight={700}>
                 Status Audit Trail
               </Typography>
-              {(selectedOrder.statusHistory || []).map((h, i) => (
+              {(activeSelectedOrder.statusHistory || []).map((h, i) => (
                 <Typography key={i} variant="caption" color="text.secondary">
                   • <strong>{h.status}</strong> by {h.by || 'System'} at{' '}
                   {h.at ? new Date(h.at).toLocaleString() : ''} {h.note ? `(${h.note})` : ''}
                 </Typography>
               ))}
-              {Array.isArray(selectedOrder.deliveryLogs) && selectedOrder.deliveryLogs.length > 0 && (
-                <>
-                  <Divider sx={{ my: 1 }} />
-                  <Typography variant="subtitle2" fontWeight={700}>
-                    Delivery Partner Logs
-                  </Typography>
-                  {selectedOrder.deliveryLogs.map((l, idx) => (
-                    <Typography key={idx} variant="caption" color="text.secondary">
-                      • <strong>{l.stage}</strong> ({l.partnerName || 'Rider'}) —{' '}
-                      {l.timestamp ? new Date(l.timestamp).toLocaleString() : ''}{' '}
-                      {l.note ? `(${l.note})` : ''}
+              {Array.isArray(activeSelectedOrder.deliveryLogs) &&
+                activeSelectedOrder.deliveryLogs.length > 0 && (
+                  <>
+                    <Divider sx={{ my: 1 }} />
+                    <Typography variant="subtitle2" fontWeight={700}>
+                      Delivery Partner Logs
                     </Typography>
-                  ))}
-                </>
-              )}
+                    {activeSelectedOrder.deliveryLogs.map((l, idx) => (
+                      <Typography key={idx} variant="caption" color="text.secondary">
+                        • <strong>{l.stage}</strong> ({l.partnerName || 'Rider'}) —{' '}
+                        {l.timestamp ? new Date(l.timestamp).toLocaleString() : ''}{' '}
+                        {l.note ? `(${l.note})` : ''}
+                      </Typography>
+                    ))}
+                  </>
+                )}
             </Box>
           )}
         </DialogContent>
@@ -1578,7 +1708,7 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
         </DialogActions>
       </Dialog>
 
-      {/* Delivery Assignment Modal (Online Partners from DeliveryPartnerSystem + Rejection Fallback) */}
+      {/* Delivery Assignment Modal */}
       <Dialog
         open={deliveryModal.open}
         onClose={() => setDeliveryModal((d) => ({ ...d, open: false }))}
@@ -1623,7 +1753,8 @@ export default function AdminDashboardPanel({ adminUser, onLogout }) {
 
             {deliveryPartners.length === 0 ? (
               <Alert severity="info">
-                Koi registered delivery partner nahi mila. Delivery Partner page se registration karwayein ya neeche Third-Party select karein.
+                Koi registered delivery partner nahi mila. Delivery Partner page se registration
+                karwayein ya neeche Third-Party select karein.
               </Alert>
             ) : (
               <Stack spacing={1} sx={{ maxHeight: 240, overflowY: 'auto', pr: 0.5 }}>
