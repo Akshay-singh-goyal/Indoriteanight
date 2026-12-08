@@ -16,9 +16,9 @@ import {
   ListItemText,
   Paper,
   Rating,
-  ToggleButton,
-  ToggleButtonGroup,
   Alert,
+  CircularProgress,
+  Tooltip,
 } from '@mui/material';
 import {
   ChevronLeft,
@@ -28,7 +28,6 @@ import {
   X,
   Star,
   Sparkles,
-  Camera,
   Music,
   Volume2,
   VolumeX,
@@ -41,6 +40,11 @@ import {
   Image as ImageIcon,
   Video,
   ExternalLink,
+  Play,
+  Pause,
+  Check,
+  Palette,
+  Send,
 } from 'lucide-react';
 import { http } from '../services/api';
 
@@ -50,21 +54,22 @@ const SEEN_STORIES_KEY = 'tapri_seen_story_ids_v1';
 const LIKED_STORIES_KEY = 'tapri_liked_story_ids_v1';
 const OWNER_STORIES_KEY = 'tapri_owned_story_ids_v1';
 const USER_PHONE_KEY = 'tapri_user_phone_v1';
+const USER_NAME_KEY = 'tapri_user_name_v1';
 const VIEWER_ID_KEY = 'tapri_viewer_id_v1';
 const MAX_DURATION_MINUTES = 48 * 60; // 2880 minutes = 48 hours
 
 const DURATION_OPTIONS = [
-  { label: '1 Minute (Quick)', minutes: 1 },
-  { label: '15 Minutes', minutes: 15 },
-  { label: '1 Hour', minutes: 60 },
-  { label: '6 Hours', minutes: 360 },
-  { label: '12 Hours', minutes: 720 },
-  { label: '24 Hours (1 Day)', minutes: 1440 },
-  { label: '48 Hours (Max 2 Days)', minutes: 2880 },
+  { label: '1m', fullLabel: '1 Minute (Quick)', minutes: 1 },
+  { label: '15m', fullLabel: '15 Minutes', minutes: 15 },
+  { label: '1h', fullLabel: '1 Hour', minutes: 60 },
+  { label: '6h', fullLabel: '6 Hours', minutes: 360 },
+  { label: '12h', fullLabel: '12 Hours', minutes: 720 },
+  { label: '24h', fullLabel: '24 Hours (1 Day)', minutes: 1440 },
+  { label: '48h', fullLabel: '48 Hours (Max 2 Days)', minutes: 2880 },
 ];
 
 const MUSIC_PRESETS = [
-  { id: '', title: 'No Music', artist: '', audioUrl: '' },
+  { id: '', title: 'No Music', artist: 'Original audio / silent', audioUrl: '' },
   {
     id: 'meri-chai-ki-tapri',
     title: 'Meri Chai Ki Tapri Pe Sabki Nazar',
@@ -100,11 +105,31 @@ const MUSIC_PRESETS = [
 ];
 
 const TAPRI_CARD_COLORS = [
-  { label: 'Espresso', hex: '#29150A' },
-  { label: 'Kadak Chai', hex: '#7C2D12' },
-  { label: 'Gur Kulhad', hex: '#92400E' },
-  { label: 'Midnight Tapri', hex: '#18181B' },
-  { label: 'Elaichi Leaf', hex: '#14532D' },
+  {
+    label: 'Espresso',
+    hex: '#29150A',
+    gradient: 'linear-gradient(155deg, #3D1F0D 0%, #1F0F06 60%, #0D0603 100%)',
+  },
+  {
+    label: 'Kadak Chai',
+    hex: '#7C2D12',
+    gradient: 'linear-gradient(155deg, #C2410C 0%, #7C2D12 55%, #431407 100%)',
+  },
+  {
+    label: 'Gur Kulhad',
+    hex: '#92400E',
+    gradient: 'linear-gradient(155deg, #D97706 0%, #92400E 55%, #451A03 100%)',
+  },
+  {
+    label: 'Midnight Tapri',
+    hex: '#18181B',
+    gradient: 'linear-gradient(155deg, #27272A 0%, #18181B 55%, #09090B 100%)',
+  },
+  {
+    label: 'Elaichi Leaf',
+    hex: '#14532D',
+    gradient: 'linear-gradient(155deg, #15803D 0%, #14532D 55%, #052E16 100%)',
+  },
 ];
 
 const CHAI_UI = {
@@ -117,7 +142,8 @@ const CHAI_UI = {
   accent: '#D97706',
   ink: '#29150A',
   inkMuted: '#6F4E37',
-  storyRing: 'linear-gradient(135deg, #FBBF24 0%, #D97706 48%, #9A3412 100%)',
+  igStoryRing:
+    'linear-gradient(45deg, #FBBF24 0%, #F97316 32%, #E11D48 68%, #9333EA 100%)',
 };
 
 const normalizePhone = (phone = '') => String(phone).replace(/\D/g, '').slice(-10);
@@ -135,6 +161,22 @@ function saveUserPhone(phone) {
   if (!digits) return;
   try {
     localStorage.setItem(USER_PHONE_KEY, digits);
+  } catch (_) {}
+}
+
+function getSavedUserName() {
+  try {
+    return localStorage.getItem(USER_NAME_KEY) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function saveUserName(name) {
+  const clean = String(name || '').trim();
+  if (!clean) return;
+  try {
+    localStorage.setItem(USER_NAME_KEY, clean);
   } catch (_) {}
 }
 
@@ -185,6 +227,24 @@ function addIdToList(storageKey, id) {
   return current;
 }
 
+function formatTimeAgo(dateStr) {
+  if (!dateStr) return 'Just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(dateStr).getTime()) / 1000));
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  return `${Math.floor(diffHr / 24)}d`;
+}
+
+function getGradientForHex(hex) {
+  const found = TAPRI_CARD_COLORS.find(
+    (c) => c.hex.toLowerCase() === String(hex || '').toLowerCase()
+  );
+  return found ? found.gradient : hex || TAPRI_CARD_COLORS[0].gradient;
+}
+
 function validateVideoUnder30Sec(file) {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video');
@@ -203,7 +263,7 @@ function validateVideoUnder30Sec(file) {
 }
 
 const getInitialStoryForm = () => ({
-  userName: '',
+  userName: getSavedUserName(),
   userPhone: getSavedPhone(),
   dishName: '',
   rating: 5,
@@ -216,6 +276,57 @@ const getInitialStoryForm = () => ({
   music: { title: '', artist: '', audioUrl: '' },
 });
 
+function MusicEqualizer({ color = '#FFFDF9', size = 12 }) {
+  return (
+    <Box
+      sx={{
+        display: 'inline-flex',
+        alignItems: 'flex-end',
+        gap: '2px',
+        height: size,
+        flexShrink: 0,
+        '@keyframes igEq1': {
+          '0%, 100%': { height: '35%' },
+          '50%': { height: '100%' },
+        },
+        '@keyframes igEq2': {
+          '0%, 100%': { height: '90%' },
+          '50%': { height: '30%' },
+        },
+        '@keyframes igEq3': {
+          '0%, 100%': { height: '50%' },
+          '50%': { height: '95%' },
+        },
+      }}
+    >
+      <Box
+        sx={{
+          width: 2.5,
+          borderRadius: 99,
+          bgcolor: color,
+          animation: 'igEq1 0.75s ease-in-out infinite',
+        }}
+      />
+      <Box
+        sx={{
+          width: 2.5,
+          borderRadius: 99,
+          bgcolor: color,
+          animation: 'igEq2 0.65s ease-in-out infinite',
+        }}
+      />
+      <Box
+        sx={{
+          width: 2.5,
+          borderRadius: 99,
+          bgcolor: color,
+          animation: 'igEq3 0.85s ease-in-out infinite',
+        }}
+      />
+    </Box>
+  );
+}
+
 export default function BannerAndStoriesSection({ onNavigateLink }) {
   const [banners, setBanners] = useState([]);
   const [activeSlide, setActiveSlide] = useState(0);
@@ -225,22 +336,31 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
   const [likedIds, setLikedIds] = useState(() => getIdList(LIKED_STORIES_KEY));
   const [ownedIds, setOwnedIds] = useState(() => getIdList(OWNER_STORIES_KEY));
 
-  // Create / Edit modal state
+  // Instagram Story Studio (Create / Edit) state
   const [storyModalOpen, setStoryModalOpen] = useState(false);
   const [editingStoryId, setEditingStoryId] = useState(null);
   const [storyForm, setStoryForm] = useState(getInitialStoryForm);
+  const [studioSheet, setStudioSheet] = useState(null); // null | 'music' | 'dish' | 'duration'
+  const [previewPlayingId, setPreviewPlayingId] = useState('');
 
   // Viewer state
   const [viewingStory, setViewingStory] = useState(null);
   const [storyProgress, setStoryProgress] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
   const [menuAnchorEl, setMenuAnchorEl] = useState(null);
+  const [heartBurst, setHeartBurst] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState('');
 
   const audioRef = useRef(null);
+  const previewAudioRef = useRef(null);
+  const viewerVideoRef = useRef(null);
+  const mediaInputRef = useRef(null);
+  const elapsedRef = useRef(0);
+  const lastTapRef = useRef(0);
+  const singleTapTimerRef = useRef(null);
   const [isMuted, setIsMuted] = useState(false);
 
   const seenSet = useMemo(() => new Set(seenIds), [seenIds]);
@@ -259,7 +379,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     [ownedSet]
   );
 
-  // Unseen first, seen stories at the end
+  // Unseen first, seen stories at the end (just like Instagram)
   const orderedStories = useMemo(() => {
     const unseen = stories.filter((s) => !seenSet.has(String(s._id)));
     const seen = stories
@@ -273,27 +393,45 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     return orderedStories.findIndex((s) => String(s._id) === String(viewingStory._id));
   }, [orderedStories, viewingStory]);
 
+  const stopPreviewAudio = useCallback(() => {
+    const pEl = previewAudioRef.current;
+    if (pEl) {
+      pEl.pause();
+      pEl.currentTime = 0;
+    }
+    setPreviewPlayingId('');
+  }, []);
+
   const closeStoryViewer = useCallback(() => {
+    if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
     setMenuAnchorEl(null);
     setIsPaused(false);
+    setHeartBurst(false);
     const el = audioRef.current;
     if (el) {
       el.pause();
       el.currentTime = 0;
     }
+    elapsedRef.current = 0;
     setViewingStory(null);
     setStoryProgress(0);
   }, []);
 
-  const handleOpenStory = useCallback((story) => {
-    if (!story) return;
-    setMenuAnchorEl(null);
-    setIsPaused(false);
-    setStoryProgress(0);
-    setViewingStory(story);
-    const updatedSeen = saveSeenStoryId(story._id);
-    if (updatedSeen) setSeenIds(updatedSeen);
-  }, []);
+  const handleOpenStory = useCallback(
+    (story) => {
+      if (!story) return;
+      stopPreviewAudio();
+      setMenuAnchorEl(null);
+      setIsPaused(false);
+      setHeartBurst(false);
+      elapsedRef.current = 0;
+      setStoryProgress(0);
+      setViewingStory(story);
+      const updatedSeen = saveSeenStoryId(story._id);
+      if (updatedSeen) setSeenIds(updatedSeen);
+    },
+    [stopPreviewAudio]
+  );
 
   const handleNextStory = useCallback(() => {
     if (activeStoryIndex >= 0 && activeStoryIndex + 1 < orderedStories.length) {
@@ -307,60 +445,91 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     if (activeStoryIndex > 0) {
       handleOpenStory(orderedStories[activeStoryIndex - 1]);
     } else {
+      elapsedRef.current = 0;
       setStoryProgress(0);
+      if (viewerVideoRef.current) {
+        viewerVideoRef.current.currentTime = 0;
+      }
+      if (audioRef.current) {
+        audioRef.current.currentTime = 0;
+      }
     }
-  }, [activeStoryIndex, orderedStories, handleOpenStory]);
+  }, [activeStoryIndex, orderedStories]);
 
-  // Sync audio with open story
+  // Sync viewer audio & video playback
   useEffect(() => {
     const el = audioRef.current;
-    if (!viewingStory?.music?.audioUrl || !el) return;
+    if (!el) return;
 
-    el.src = viewingStory.music.audioUrl;
+    if (!viewingStory?.music?.audioUrl) {
+      el.pause();
+      el.currentTime = 0;
+      return;
+    }
+
+    if (el.getAttribute('data-src') !== viewingStory.music.audioUrl) {
+      el.src = viewingStory.music.audioUrl;
+      el.setAttribute('data-src', viewingStory.music.audioUrl);
+      el.load();
+    }
+
     el.loop = true;
     el.muted = isMuted;
-    if (!isPaused) {
+
+    if (!isPaused && !menuAnchorEl) {
       el.play().catch(() => {});
     } else {
       el.pause();
     }
+  }, [viewingStory, isMuted, isPaused, menuAnchorEl]);
 
-    return () => {
-      el.pause();
-      el.currentTime = 0;
-    };
-  }, [viewingStory, isMuted, isPaused]);
+  useEffect(() => {
+    const vEl = viewerVideoRef.current;
+    if (!vEl) return;
+    vEl.muted = isMuted || Boolean(viewingStory?.music?.audioUrl);
+    if (!isPaused && !menuAnchorEl) {
+      vEl.play().catch(() => {});
+    } else {
+      vEl.pause();
+    }
+  }, [viewingStory, isMuted, isPaused, menuAnchorEl]);
 
-  // Auto-advance / close timer
+  // Cleanup viewer audio when modal closes
+  useEffect(() => {
+    if (!viewingStory && audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current.removeAttribute('data-src');
+    }
+  }, [viewingStory]);
+
+  // Auto-advance timer with hold-to-pause precision
   useEffect(() => {
     if (!viewingStory) {
+      elapsedRef.current = 0;
       setStoryProgress(0);
       return;
     }
 
-    const totalDuration = STORY_DURATION_MS;
-    const initialElapsed = (storyProgress / 100) * totalDuration;
-    let elapsed = initialElapsed;
     let lastTick = Date.now();
-
     const interval = setInterval(() => {
       const now = Date.now();
-      if (!isPaused) {
-        elapsed += now - lastTick;
+      if (!isPaused && !menuAnchorEl) {
+        elapsedRef.current += now - lastTick;
       }
       lastTick = now;
 
-      const pct = Math.min(100, (elapsed / totalDuration) * 100);
+      const pct = Math.min(100, (elapsedRef.current / STORY_DURATION_MS) * 100);
       setStoryProgress(pct);
 
-      if (elapsed >= totalDuration) {
+      if (elapsedRef.current >= STORY_DURATION_MS) {
         clearInterval(interval);
         handleNextStory();
       }
-    }, 100);
+    }, 80);
 
     return () => clearInterval(interval);
-  }, [viewingStory, isPaused, handleNextStory]);
+  }, [viewingStory?._id, isPaused, menuAnchorEl, handleNextStory]);
 
   const loadData = useCallback(async () => {
     try {
@@ -385,15 +554,28 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     return () => clearInterval(timer);
   }, [banners.length]);
 
-  const openCreateModal = () => {
+  const closeStudioModal = () => {
+    if (submitting) return;
+    stopPreviewAudio();
+    setStudioSheet(null);
+    setStoryModalOpen(false);
+  };
+
+  const openCreateModal = (initialMode = 'image') => {
+    stopPreviewAudio();
     setEditingStoryId(null);
-    setStoryForm(getInitialStoryForm());
+    setStoryForm({
+      ...getInitialStoryForm(),
+      mediaType: initialMode,
+    });
+    setStudioSheet(null);
     setFeedbackMsg('');
     setStoryModalOpen(true);
   };
 
   const openEditModal = (story) => {
     if (!canManageStory(story)) return;
+    stopPreviewAudio();
     setMenuAnchorEl(null);
     const matchedPreset = MUSIC_PRESETS.find(
       (m) =>
@@ -413,7 +595,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
 
     setEditingStoryId(story._id);
     setStoryForm({
-      userName: story.userName || '',
+      userName: story.userName || getSavedUserName(),
       userPhone: story.userPhone || getSavedPhone(),
       dishName: story.dishName || '',
       rating: story.rating || 5,
@@ -431,20 +613,54 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
           }
         : { title: '', artist: '', audioUrl: '' },
     });
+    setStudioSheet(null);
     setFeedbackMsg('');
-    setViewingStory(null);
+    closeStoryViewer();
     setStoryModalOpen(true);
   };
 
-  const handleMusicPresetChange = (presetId) => {
-    const found = MUSIC_PRESETS.find((m) => m.id === presetId) || MUSIC_PRESETS[0];
+  const triggerMediaPicker = (accept = 'image/*,video/*') => {
+    if (!mediaInputRef.current) return;
+    mediaInputRef.current.accept = accept;
+    mediaInputRef.current.click();
+  };
+
+  const handleTogglePreviewMusic = (track, e) => {
+    e?.stopPropagation();
+    const pEl = previewAudioRef.current;
+    if (!pEl || !track?.audioUrl) return;
+
+    if (previewPlayingId === track.id) {
+      stopPreviewAudio();
+      return;
+    }
+
+    pEl.src = track.audioUrl;
+    pEl.loop = true;
+    pEl.play().catch(() => {});
+    setPreviewPlayingId(track.id);
+  };
+
+  const handleMusicPresetSelect = (track) => {
     setStoryForm((prev) => ({
       ...prev,
-      musicTrackId: found.id,
-      music: found.id
-        ? { title: found.title, artist: found.artist, audioUrl: found.audioUrl }
+      musicTrackId: track.id,
+      music: track.id
+        ? { title: track.title, artist: track.artist, audioUrl: track.audioUrl }
         : { title: '', artist: '', audioUrl: '' },
     }));
+    if (!track.id) {
+      stopPreviewAudio();
+    }
+    setStudioSheet(null);
+  };
+
+  const handleCycleThemeColor = () => {
+    const idx = TAPRI_CARD_COLORS.findIndex(
+      (c) => c.hex.toLowerCase() === String(storyForm.bgColor).toLowerCase()
+    );
+    const next = TAPRI_CARD_COLORS[(idx + 1) % TAPRI_CARD_COLORS.length];
+    setStoryForm((p) => ({ ...p, bgColor: next.hex }));
   };
 
   const handlePhoneMediaChange = async (e) => {
@@ -456,17 +672,20 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
 
     if (!isImage && !isVideo) {
       setFeedbackMsg('Please select a photo or a short video (max 30s).');
+      e.target.value = '';
       return;
     }
 
     if (isImage && file.size > 5 * 1024 * 1024) {
       setFeedbackMsg('Photo size 5 MB se kam rakhein.');
+      e.target.value = '';
       return;
     }
 
     if (isVideo) {
       if (file.size > 15 * 1024 * 1024) {
         setFeedbackMsg('Video size 15 MB se kam aur duration max 30s rakhein.');
+        e.target.value = '';
         return;
       }
       try {
@@ -508,17 +727,24 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
 
   const handleSaveStory = async (e) => {
     e.preventDefault();
-    if (!storyForm.userName.trim() || !storyForm.caption.trim()) {
-      setFeedbackMsg('Kripya apna naam aur story caption/review likhein.');
+    if (!storyForm.userName.trim()) {
+      setFeedbackMsg('Kripya apna naam likhein.');
       return;
     }
     if (
       (storyForm.mediaType === 'image' || storyForm.mediaType === 'video') &&
       !storyForm.mediaUrl.trim()
     ) {
-      setFeedbackMsg('Please upload a photo or <=30s video, or switch to Text Card.');
+      setFeedbackMsg('Pehle + icon se Photo ya Video (<=30s) select karein, ya Aa Text choose karein.');
       return;
     }
+    if (storyForm.mediaType === 'text' && !storyForm.caption.trim()) {
+      setFeedbackMsg('Text story ke liye kuch caption likhein.');
+      return;
+    }
+
+    const cleanName = storyForm.userName.trim();
+    saveUserName(cleanName);
 
     const cleanPhone = normalizePhone(storyForm.userPhone || getSavedPhone());
     if (cleanPhone) saveUserPhone(cleanPhone);
@@ -530,6 +756,8 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
 
     const payload = {
       ...storyForm,
+      userName: cleanName,
+      caption: storyForm.caption.trim() || `${cleanName}'s Chai Tapri vibe`,
       userPhone: cleanPhone,
       durationMinutes: mins,
     };
@@ -542,6 +770,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
           headers: cleanPhone ? { 'x-user-phone': cleanPhone } : {},
         });
         if (res?.success) {
+          stopPreviewAudio();
           setStoryModalOpen(false);
           setEditingStoryId(null);
           setStoryForm(getInitialStoryForm());
@@ -554,6 +783,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
           if (createdId) {
             setOwnedIds(addIdToList(OWNER_STORIES_KEY, createdId));
           }
+          stopPreviewAudio();
           setStoryModalOpen(false);
           setStoryForm(getInitialStoryForm());
           await loadData();
@@ -589,12 +819,11 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
   // Instagram-style: 1 like per user per story
   const handleLikeStory = async (storyId) => {
     const idStr = String(storyId);
-    if (likedSet.has(idStr)) return; // Already liked this story once
+    if (likedSet.has(idStr)) return;
 
     const nextLiked = addIdToList(LIKED_STORIES_KEY, idStr);
     setLikedIds(nextLiked);
 
-    // Optimistic increment
     setStories((prev) =>
       prev.map((s) =>
         String(s._id) === idStr
@@ -623,6 +852,27 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
     } catch (_) {}
   };
 
+  // Single tap Left/Right navigation vs Double-Tap Heart Like
+  const handleViewerZoneTap = (direction, e) => {
+    e.stopPropagation();
+    const now = Date.now();
+    if (now - lastTapRef.current < 270) {
+      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+      lastTapRef.current = 0;
+      setHeartBurst(true);
+      setTimeout(() => setHeartBurst(false), 750);
+      if (viewingStory?._id) handleLikeStory(viewingStory._id);
+      return;
+    }
+
+    lastTapRef.current = now;
+    if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+    singleTapTimerRef.current = setTimeout(() => {
+      if (direction === 'prev') handlePrevStory();
+      else handleNextStory();
+    }, 240);
+  };
+
   const currentBanner = banners[activeSlide] || null;
   const isMobile = typeof window !== 'undefined' && window.innerWidth < 600;
   const bannerImg = currentBanner
@@ -632,10 +882,23 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
   const unseenCount = stories.filter((s) => !seenSet.has(String(s._id))).length;
   const viewerIsOwner = viewingStory ? canManageStory(viewingStory) : false;
   const viewerHasLiked = viewingStory ? likedSet.has(String(viewingStory._id)) : false;
+  const activeDurationObj =
+    DURATION_OPTIONS.find((d) => d.minutes === Number(storyForm.durationMinutes)) ||
+    DURATION_OPTIONS[5];
 
   return (
     <Box sx={{ mb: 2.5 }}>
       <audio ref={audioRef} preload="none" />
+      <audio ref={previewAudioRef} preload="none" />
+
+      {/* Hidden native picker triggered from Instagram + icons */}
+      <input
+        ref={mediaInputRef}
+        type="file"
+        hidden
+        accept="image/*,video/*"
+        onChange={handlePhoneMediaChange}
+      />
 
       {/* Instagram-Style Chai Tapri Stories Tray */}
       <Paper
@@ -673,7 +936,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
             <Box>
               <Stack direction="row" spacing={1} alignItems="center">
                 <Typography variant="subtitle2" fontWeight={800} sx={{ color: CHAI_UI.ink }}>
-                  Chai Tapri Stories
+                  Tapri Stories
                 </Typography>
                 {unseenCount > 0 && (
                   <Chip
@@ -690,91 +953,96 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 )}
               </Stack>
               <Typography variant="caption" sx={{ color: CHAI_UI.inkMuted }}>
-                Photo, 30s reel &amp; kulhad reviews
+                Photo, 30s video &amp; music vibes
               </Typography>
             </Box>
           </Stack>
 
-          <Button
-            size="small"
-            variant="contained"
-            startIcon={<Plus size={15} />}
-            onClick={openCreateModal}
-            sx={{
-              bgcolor: CHAI_UI.primary,
-              color: '#FFFDF9',
-              fontWeight: 800,
-              fontSize: '0.75rem',
-              borderRadius: 2.5,
-              px: 1.5,
-              boxShadow: 'none',
-              '&:hover': { bgcolor: CHAI_UI.primaryHover, boxShadow: 'none' },
-            }}
-          >
-            Post Story
-          </Button>
+          <Tooltip title="Add Story (Photo / Video / Music)">
+            <IconButton
+              onClick={() => openCreateModal('image')}
+              size="small"
+              sx={{
+                width: 34,
+                height: 34,
+                borderRadius: '50%',
+                background: CHAI_UI.igStoryRing,
+                color: '#FFFFFF',
+                boxShadow: '0 4px 12px rgba(225, 29, 72, 0.25)',
+                '&:hover': { transform: 'scale(1.06)' },
+                transition: 'transform 0.15s ease',
+              }}
+            >
+              <Plus size={19} strokeWidth={2.6} />
+            </IconButton>
+          </Tooltip>
         </Stack>
 
         <Stack
           direction="row"
-          spacing={2}
+          spacing={1.85}
           sx={{
             overflowX: 'auto',
             pb: 0.75,
-            '&::-webkit-scrollbar': { height: 5 },
+            '&::-webkit-scrollbar': { height: 4 },
             '&::-webkit-scrollbar-thumb': {
               bgcolor: CHAI_UI.border,
               borderRadius: 99,
             },
           }}
         >
-          {/* Add Story Creator Ring */}
+          {/* Instagram-Style "Your Story" + Ring */}
           <Box
-            onClick={openCreateModal}
+            onClick={() => openCreateModal('image')}
             sx={{
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
-              width: 78,
+              width: 74,
               flexShrink: 0,
               cursor: 'pointer',
+              '&:hover .ig-add-ring': { transform: 'scale(1.04)' },
             }}
           >
             <Box
+              className="ig-add-ring"
               sx={{
                 position: 'relative',
                 p: '3px',
                 borderRadius: '50%',
-                border: `2px dashed ${CHAI_UI.accent}`,
+                border: `1.5px solid ${CHAI_UI.border}`,
+                transition: 'transform 0.16s ease',
               }}
             >
               <Avatar
                 sx={{
-                  width: 58,
-                  height: 58,
+                  width: 60,
+                  height: 60,
                   bgcolor: CHAI_UI.warmSurface,
                   color: CHAI_UI.primary,
+                  fontWeight: 800,
                 }}
               >
-                <Camera size={22} />
+                <Plus size={26} strokeWidth={2.4} />
               </Avatar>
               <Box
                 sx={{
                   position: 'absolute',
                   bottom: 0,
                   right: 0,
-                  width: 21,
-                  height: 21,
+                  width: 22,
+                  height: 22,
                   borderRadius: '50%',
-                  bgcolor: CHAI_UI.primary,
-                  color: '#FFFDF9',
+                  bgcolor: '#0095F6',
+                  color: '#FFFFFF',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  border: `2px solid ${CHAI_UI.surface}`,
+                  border: `2.5px solid ${CHAI_UI.surface}`,
+                  boxShadow: '0 2px 6px rgba(0,0,0,0.2)',
                 }}
               >
-                <Plus size={12} />
+                <Plus size={12} strokeWidth={3} />
               </Box>
             </Box>
             <Typography
@@ -784,15 +1052,16 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 mt: 0.7,
                 width: '100%',
                 textAlign: 'center',
-                fontWeight: 800,
-                color: CHAI_UI.inkMuted,
+                fontWeight: 700,
+                fontSize: '0.72rem',
+                color: CHAI_UI.ink,
               }}
             >
-              Add Vibe
+              Your Story
             </Typography>
           </Box>
 
-          {/* Story Rings */}
+          {/* Published Story Rings */}
           {orderedStories.map((story) => {
             const isSeen = seenSet.has(String(story._id));
             return (
@@ -803,7 +1072,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'center',
-                  width: 80,
+                  width: 76,
                   flexShrink: 0,
                   cursor: 'pointer',
                   transition: 'transform 0.16s ease',
@@ -814,7 +1083,7 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                   sx={{
                     p: '2.5px',
                     borderRadius: '50%',
-                    background: isSeen ? '#D8C5B0' : CHAI_UI.storyRing,
+                    background: isSeen ? '#D4D4D8' : CHAI_UI.igStoryRing,
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -822,25 +1091,63 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                 >
                   <Box
                     sx={{
-                      p: '2px',
+                      p: '2.5px',
                       borderRadius: '50%',
                       bgcolor: CHAI_UI.surface,
                     }}
                   >
-                    <Avatar
-                      src={story.mediaType === 'image' ? story.mediaUrl : undefined}
-                      alt={story.userName}
-                      sx={{
-                        width: 56,
-                        height: 56,
-                        bgcolor: story.bgColor || CHAI_UI.primary,
-                        color: '#FFFDF9',
-                        fontWeight: 800,
-                        fontSize: '1.05rem',
-                      }}
-                    >
-                      {(story.userName || story.dishName || 'C')[0].toUpperCase()}
-                    </Avatar>
+                    {story.mediaType === 'video' && story.mediaUrl ? (
+                      <Box
+                        sx={{
+                          width: 58,
+                          height: 58,
+                          borderRadius: '50%',
+                          overflow: 'hidden',
+                          position: 'relative',
+                          bgcolor: '#18181B',
+                        }}
+                      >
+                        <Box
+                          component="video"
+                          src={story.mediaUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          sx={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                        />
+                        <Box
+                          sx={{
+                            position: 'absolute',
+                            bottom: 2,
+                            right: 2,
+                            width: 16,
+                            height: 16,
+                            borderRadius: '50%',
+                            bgcolor: 'rgba(0,0,0,0.65)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <Play size={8} fill="#FFF" color="#FFF" />
+                        </Box>
+                      </Box>
+                    ) : (
+                      <Avatar
+                        src={story.mediaType === 'image' ? story.mediaUrl : undefined}
+                        alt={story.userName}
+                        sx={{
+                          width: 58,
+                          height: 58,
+                          background: getGradientForHex(story.bgColor),
+                          color: '#FFFDF9',
+                          fontWeight: 800,
+                          fontSize: '1.1rem',
+                        }}
+                      >
+                        {(story.userName || story.dishName || 'C')[0].toUpperCase()}
+                      </Avatar>
+                    )}
                   </Box>
                 </Box>
 
@@ -851,27 +1158,51 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
                     mt: 0.7,
                     width: '100%',
                     textAlign: 'center',
-                    fontWeight: isSeen ? 600 : 800,
-                    color: isSeen ? CHAI_UI.inkMuted : CHAI_UI.ink,
+                    fontSize: '0.72rem',
+                    fontWeight: isSeen ? 500 : 700,
+                    color: isSeen ? '#71717A' : CHAI_UI.ink,
                   }}
                 >
                   {story.userName || 'Tapri Guest'}
                 </Typography>
 
-                {story.dishName && (
-                  <Typography
-                    variant="caption"
-                    noWrap
-                    sx={{
-                      width: '100%',
-                      textAlign: 'center',
-                      fontSize: '0.66rem',
-                      color: CHAI_UI.primary,
-                      fontWeight: 700,
-                    }}
+                {story.music?.title ? (
+                  <Stack
+                    direction="row"
+                    spacing={0.35}
+                    alignItems="center"
+                    justifyContent="center"
+                    sx={{ width: '100%', px: 0.25 }}
                   >
-                    {story.dishName}
-                  </Typography>
+                    <Music size={9} color={CHAI_UI.primary} style={{ flexShrink: 0 }} />
+                    <Typography
+                      variant="caption"
+                      noWrap
+                      sx={{
+                        fontSize: '0.62rem',
+                        color: CHAI_UI.inkMuted,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {story.music.title}
+                    </Typography>
+                  </Stack>
+                ) : (
+                  story.dishName && (
+                    <Typography
+                      variant="caption"
+                      noWrap
+                      sx={{
+                        width: '100%',
+                        textAlign: 'center',
+                        fontSize: '0.62rem',
+                        color: CHAI_UI.primary,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {story.dishName}
+                    </Typography>
+                  )
                 )}
               </Box>
             );
@@ -1026,159 +1357,336 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
         </Box>
       )}
 
-      {/* Instagram-Style Story Viewer Dialog */}
+      {/* ==================== INSTAGRAM FULL-BLEED 9:16 STORY VIEWER ==================== */}
       <Dialog
         open={Boolean(viewingStory)}
         onClose={closeStoryViewer}
-        maxWidth="xs"
-        fullWidth
+        maxWidth={false}
         PaperProps={{
           sx: {
-            borderRadius: 4,
+            width: { xs: '100vw', sm: 410 },
+            height: { xs: '100dvh', sm: 720 },
+            maxWidth: '100vw',
+            maxHeight: { xs: '100dvh', sm: '92vh' },
+            m: { xs: 0, sm: 2 },
+            borderRadius: { xs: 0, sm: 4 },
             overflow: 'hidden',
-            bgcolor: viewingStory?.bgColor || '#18181B',
-            color: '#FFFDF9',
-            m: { xs: 1, sm: 2 },
+            bgcolor: '#09090B',
+            color: '#FFFFFF',
+            boxShadow: '0 25px 60px rgba(0,0,0,0.65)',
+          },
+        }}
+        slotProps={{
+          backdrop: {
+            sx: { backgroundColor: 'rgba(0, 0, 0, 0.88)', backdropFilter: 'blur(8px)' },
           },
         }}
       >
         {viewingStory && (
           <Box
-            onMouseDown={() => setIsPaused(true)}
-            onMouseUp={() => setIsPaused(false)}
-            onTouchStart={() => setIsPaused(true)}
-            onTouchEnd={() => setIsPaused(false)}
+            onPointerDown={() => setIsPaused(true)}
+            onPointerUp={() => setIsPaused(false)}
+            onPointerCancel={() => setIsPaused(false)}
             sx={{
               position: 'relative',
-              minHeight: { xs: 500, sm: 570 },
+              width: '100%',
+              height: '100%',
               display: 'flex',
               flexDirection: 'column',
-              bgcolor: viewingStory.bgColor || '#18181B',
+              justifyContent: 'space-between',
+              overflow: 'hidden',
+              userSelect: 'none',
+              touchAction: 'manipulation',
+              background:
+                viewingStory.mediaType === 'text' || !viewingStory.mediaUrl
+                  ? getGradientForHex(viewingStory.bgColor)
+                  : '#09090B',
             }}
           >
-            {/* Top Progress Segments */}
-            <Stack direction="row" spacing={0.5} sx={{ px: 1.5, pt: 1.25, zIndex: 6 }}>
-              {orderedStories.map((st, i) => {
-                const barVal =
-                  i < activeStoryIndex ? 100 : i === activeStoryIndex ? storyProgress : 0;
-                return (
-                  <LinearProgress
-                    key={st._id || i}
-                    variant="determinate"
-                    value={barVal}
+            {/* FULL-BLEED BACKGROUND MEDIA */}
+            {viewingStory.mediaType === 'video' && viewingStory.mediaUrl ? (
+              <Box
+                ref={viewerVideoRef}
+                component="video"
+                src={viewingStory.mediaUrl}
+                autoPlay
+                playsInline
+                muted={isMuted || Boolean(viewingStory.music?.audioUrl)}
+                controls={false}
+                onEnded={handleNextStory}
+                sx={{
+                  position: 'absolute',
+                  inset: 0,
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'cover',
+                  zIndex: 1,
+                }}
+              />
+            ) : viewingStory.mediaType === 'image' && viewingStory.mediaUrl ? (
+              <Box
+                component="img"
+                src={viewingStory.mediaUrl}
+                alt={viewingStory.dishName || viewingStory.userName || 'Story'}
+                sx={{
+                  position: 'absolute',
+                  inset: 0,
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'cover',
+                  zIndex: 1,
+                }}
+              />
+            ) : null}
+
+            {/* TOP & BOTTOM INSTAGRAM GRADIENT SCRIMS */}
+            <Box
+              sx={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                right: 0,
+                height: 150,
+                background:
+                  'linear-gradient(180deg, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.32) 55%, rgba(0,0,0,0) 100%)',
+                zIndex: 2,
+                pointerEvents: 'none',
+              }}
+            />
+            <Box
+              sx={{
+                position: 'absolute',
+                bottom: 0,
+                left: 0,
+                right: 0,
+                height: 220,
+                background:
+                  'linear-gradient(0deg, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0.45) 55%, rgba(0,0,0,0) 100%)',
+                zIndex: 2,
+                pointerEvents: 'none',
+              }}
+            />
+
+            {/* DOUBLE-TAP HEART BURST ANIMATION */}
+            {heartBurst && (
+              <Box
+                sx={{
+                  position: 'absolute',
+                  top: '50%',
+                  left: '50%',
+                  transform: 'translate(-50%, -50%)',
+                  zIndex: 9,
+                  pointerEvents: 'none',
+                  '@keyframes igHeartPop': {
+                    '0%': { transform: 'translate(-50%, -50%) scale(0.3)', opacity: 0 },
+                    '35%': { transform: 'translate(-50%, -50%) scale(1.2)', opacity: 1 },
+                    '70%': { transform: 'translate(-50%, -50%) scale(0.95)', opacity: 1 },
+                    '100%': { transform: 'translate(-50%, -50%) scale(1.35)', opacity: 0 },
+                  },
+                  animation: 'igHeartPop 0.75s ease forwards',
+                }}
+              >
+                <Heart size={86} fill="#EF4444" color="#EF4444" />
+              </Box>
+            )}
+
+            {/* TAP LEFT (PREV) & TAP RIGHT (NEXT) ZONES */}
+            <Box
+              onClick={(e) => handleViewerZoneTap('prev', e)}
+              sx={{
+                position: 'absolute',
+                top: 84,
+                bottom: 84,
+                left: 0,
+                width: '32%',
+                zIndex: 4,
+                cursor: 'pointer',
+              }}
+            />
+            <Box
+              onClick={(e) => handleViewerZoneTap('next', e)}
+              sx={{
+                position: 'absolute',
+                top: 84,
+                bottom: 84,
+                right: 0,
+                width: '68%',
+                zIndex: 4,
+                cursor: 'pointer',
+              }}
+            />
+
+            {/* TOP PROGRESS + HEADER (NAME & MUSIC TOGETHER LIKE INSTAGRAM!) */}
+            <Box sx={{ position: 'relative', zIndex: 6, pt: 1.25, px: 1.5 }}>
+              <Stack direction="row" spacing={0.5} sx={{ mb: 1.25 }}>
+                {orderedStories.map((st, i) => {
+                  const barVal =
+                    i < activeStoryIndex ? 100 : i === activeStoryIndex ? storyProgress : 0;
+                  return (
+                    <LinearProgress
+                      key={st._id || i}
+                      variant="determinate"
+                      value={barVal}
+                      sx={{
+                        flex: 1,
+                        height: 2.5,
+                        borderRadius: 99,
+                        bgcolor: 'rgba(255,255,255,0.3)',
+                        '& .MuiLinearProgress-bar': {
+                          bgcolor: '#FFFFFF',
+                          transition: 'none',
+                        },
+                      }}
+                    />
+                  );
+                })}
+              </Stack>
+
+              <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+                {/* Left: Avatar + Name + Music right under Name */}
+                <Stack direction="row" spacing={1.25} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
+                  <Avatar
+                    src={viewingStory.mediaType === 'image' ? viewingStory.mediaUrl : undefined}
+                    alt={viewingStory.userName}
                     sx={{
-                      flex: 1,
-                      height: 3,
-                      borderRadius: 99,
-                      bgcolor: 'rgba(255,253,249,0.24)',
-                      '& .MuiLinearProgress-bar': {
-                        bgcolor: CHAI_UI.accent,
-                      },
+                      width: 36,
+                      height: 36,
+                      border: '2px solid rgba(255,255,255,0.9)',
+                      background: getGradientForHex(viewingStory.bgColor),
+                      fontWeight: 800,
+                      fontSize: '0.95rem',
                     }}
-                  />
-                );
-              })}
-            </Stack>
+                  >
+                    {(viewingStory.userName || 'T')[0].toUpperCase()}
+                  </Avatar>
 
-            {/* Story Header */}
-            <Stack
-              direction="row"
-              justifyContent="space-between"
-              alignItems="center"
-              sx={{ px: 1.75, py: 1.25, zIndex: 6 }}
-            >
-              <Stack direction="row" spacing={1.25} alignItems="center" sx={{ minWidth: 0 }}>
-                <Avatar
-                  src={viewingStory.mediaType === 'image' ? viewingStory.mediaUrl : undefined}
-                  alt={viewingStory.userName}
-                  sx={{
-                    width: 36,
-                    height: 36,
-                    border: `2px solid ${CHAI_UI.accent}`,
-                    bgcolor: CHAI_UI.primary,
-                    fontWeight: 800,
-                  }}
-                >
-                  {(viewingStory.userName || 'C')[0].toUpperCase()}
-                </Avatar>
-                <Box sx={{ minWidth: 0 }}>
-                  <Stack direction="row" spacing={0.75} alignItems="center">
-                    <Typography variant="subtitle2" fontWeight={800} noWrap>
-                      {viewingStory.userName || 'Tapri Guest'}
-                    </Typography>
-                    {isPaused && (
-                      <Chip
-                        size="small"
-                        label="PAUSED"
-                        sx={{
-                          height: 17,
-                          fontSize: '0.6rem',
-                          fontWeight: 800,
-                          bgcolor: 'rgba(255,253,249,0.2)',
-                          color: '#FFFDF9',
-                        }}
-                      />
-                    )}
-                  </Stack>
-
-                  <Stack direction="row" spacing={0.75} alignItems="center">
-                    {viewingStory.dishName && (
-                      <Typography variant="caption" sx={{ color: '#FDE68A', fontWeight: 700 }} noWrap>
-                        {viewingStory.dishName}
+                  <Box sx={{ minWidth: 0, flex: 1 }}>
+                    <Stack direction="row" spacing={0.75} alignItems="center">
+                      <Typography
+                        variant="subtitle2"
+                        fontWeight={700}
+                        noWrap
+                        sx={{ color: '#FFFFFF', fontSize: '0.88rem', lineHeight: 1.2 }}
+                      >
+                        {viewingStory.userName || 'Tapri Guest'}
                       </Typography>
-                    )}
-                    {viewingStory.durationMinutes && (
-                      <Stack direction="row" spacing={0.3} alignItems="center">
-                        <Clock size={11} color="#FFEDD5" />
-                        <Typography variant="caption" sx={{ color: '#FFEDD5' }}>
-                          {viewingStory.durationMinutes}m
+                      <Typography
+                        variant="caption"
+                        sx={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.72rem', flexShrink: 0 }}
+                      >
+                        {formatTimeAgo(viewingStory.createdAt)}
+                      </Typography>
+                      {isPaused && (
+                        <Chip
+                          size="small"
+                          label="PAUSED"
+                          sx={{
+                            height: 16,
+                            fontSize: '0.58rem',
+                            fontWeight: 800,
+                            bgcolor: 'rgba(255,255,255,0.22)',
+                            color: '#FFFFFF',
+                          }}
+                        />
+                      )}
+                    </Stack>
+
+                    {/* Music Track Directly With Name (Instagram Header Placement) */}
+                    {viewingStory.music?.title ? (
+                      <Stack
+                        direction="row"
+                        spacing={0.6}
+                        alignItems="center"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setIsMuted((m) => !m);
+                        }}
+                        sx={{ mt: 0.2, cursor: 'pointer', minWidth: 0 }}
+                      >
+                        {!isMuted && !isPaused ? (
+                          <MusicEqualizer color="#FFFFFF" size={10} />
+                        ) : (
+                          <Music size={11} color="#FFFFFF" style={{ flexShrink: 0 }} />
+                        )}
+                        <Typography
+                          variant="caption"
+                          noWrap
+                          sx={{
+                            color: 'rgba(255,255,255,0.94)',
+                            fontWeight: 600,
+                            fontSize: '0.72rem',
+                            lineHeight: 1.2,
+                            textShadow: '0 1px 4px rgba(0,0,0,0.6)',
+                          }}
+                        >
+                          {viewingStory.music.artist
+                            ? `${viewingStory.music.title} • ${viewingStory.music.artist}`
+                            : viewingStory.music.title}
                         </Typography>
                       </Stack>
+                    ) : (
+                      viewingStory.dishName && (
+                        <Typography
+                          variant="caption"
+                          noWrap
+                          sx={{
+                            display: 'block',
+                            color: '#FDE68A',
+                            fontWeight: 600,
+                            fontSize: '0.7rem',
+                          }}
+                        >
+                          {viewingStory.dishName}
+                        </Typography>
+                      )
                     )}
-                  </Stack>
-                </Box>
-              </Stack>
+                  </Box>
+                </Stack>
 
-              <Stack direction="row" spacing={0.25} alignItems="center">
-                {viewingStory.music?.audioUrl && (
+                {/* Right: Mute + Owner Menu + Close */}
+                <Stack direction="row" spacing={0.25} alignItems="center" sx={{ flexShrink: 0 }}>
+                  {(viewingStory.music?.audioUrl || viewingStory.mediaType === 'video') && (
+                    <IconButton
+                      size="small"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsMuted((m) => !m);
+                      }}
+                      sx={{ color: '#FFFFFF' }}
+                    >
+                      {isMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                    </IconButton>
+                  )}
+
+                  {viewerIsOwner && (
+                    <IconButton
+                      size="small"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuAnchorEl(e.currentTarget);
+                      }}
+                      sx={{ color: '#FFFFFF' }}
+                    >
+                      <MoreHorizontal size={18} />
+                    </IconButton>
+                  )}
+
                   <IconButton
                     size="small"
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setIsMuted((m) => !m);
+                      closeStoryViewer();
                     }}
-                    sx={{ color: '#FFFDF9' }}
+                    sx={{ color: '#FFFFFF' }}
                   >
-                    {isMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
+                    <X size={20} />
                   </IconButton>
-                )}
-
-                {/* Edit / Delete menu only shown to story owner */}
-                {viewerIsOwner && (
-                  <IconButton
-                    size="small"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setMenuAnchorEl(e.currentTarget);
-                    }}
-                    sx={{ color: '#FFFDF9' }}
-                  >
-                    <MoreHorizontal size={17} />
-                  </IconButton>
-                )}
-
-                <IconButton
-                  size="small"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeStoryViewer();
-                  }}
-                  sx={{ color: '#FFFDF9' }}
-                >
-                  <X size={18} />
-                </IconButton>
+                </Stack>
               </Stack>
-            </Stack>
+            </Box>
 
             {viewerIsOwner && (
               <Menu
@@ -1201,437 +1709,888 @@ export default function BannerAndStoriesSection({ onNavigateLink }) {
               </Menu>
             )}
 
-            {/* Tap Left / Tap Right Zones */}
-            <Box
-              onClick={(e) => {
-                e.stopPropagation();
-                handlePrevStory();
-              }}
-              sx={{
-                position: 'absolute',
-                top: 64,
-                bottom: 84,
-                left: 0,
-                width: '30%',
-                zIndex: 4,
-                cursor: 'pointer',
-              }}
-            />
-            <Box
-              onClick={(e) => {
-                e.stopPropagation();
-                handleNextStory();
-              }}
-              sx={{
-                position: 'absolute',
-                top: 64,
-                bottom: 84,
-                right: 0,
-                width: '70%',
-                zIndex: 4,
-                cursor: 'pointer',
-              }}
-            />
-
-            {/* Story Body */}
-            <Box
-              sx={{
-                flex: 1,
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'center',
-                alignItems: 'center',
-                px: 2.25,
-                py: 1.5,
-                zIndex: 3,
-              }}
-            >
-              {viewingStory.mediaType === 'video' && viewingStory.mediaUrl ? (
-                <Box
-                  component="video"
-                  src={viewingStory.mediaUrl}
-                  autoPlay
-                  playsInline
-                  muted={isMuted}
-                  controls={false}
-                  onEnded={handleNextStory}
-                  sx={{
-                    width: '100%',
-                    maxHeight: 280,
-                    objectFit: 'cover',
-                    borderRadius: 3,
-                    mb: 2,
-                    border: '1px solid rgba(255,253,249,0.2)',
-                  }}
-                />
-              ) : viewingStory.mediaType === 'image' && viewingStory.mediaUrl ? (
-                <Box
-                  component="img"
-                  src={viewingStory.mediaUrl}
-                  alt={viewingStory.dishName || viewingStory.userName || 'Story'}
-                  sx={{
-                    width: '100%',
-                    maxHeight: 280,
-                    objectFit: 'cover',
-                    borderRadius: 3,
-                    mb: 2,
-                    border: '1px solid rgba(255,253,249,0.2)',
-                  }}
-                />
-              ) : (
+            {/* CENTER TEXT-ONLY STORY CONTENT (when mediaType === 'text') */}
+            {(viewingStory.mediaType === 'text' || !viewingStory.mediaUrl) && (
+              <Box
+                sx={{
+                  position: 'relative',
+                  zIndex: 3,
+                  px: 3,
+                  textAlign: 'center',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 1.5,
+                  pointerEvents: 'none',
+                }}
+              >
                 <Box
                   sx={{
-                    width: 52,
-                    height: 52,
+                    width: 54,
+                    height: 54,
                     borderRadius: '50%',
-                    bgcolor: 'rgba(255,253,249,0.14)',
+                    bgcolor: 'rgba(255,255,255,0.14)',
+                    backdropFilter: 'blur(6px)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    mb: 1.5,
                   }}
                 >
-                  <Coffee size={24} color="#FDE68A" />
+                  <Coffee size={26} color="#FDE68A" />
                 </Box>
-              )}
-
-              {viewingStory.rating && (
-                <Rating
-                  value={Number(viewingStory.rating) || 5}
-                  readOnly
-                  size="small"
-                  icon={<Star size={15} fill="#FBBF24" color="#FBBF24" />}
-                  emptyIcon={<Star size={15} color="rgba(255,253,249,0.35)" />}
-                  sx={{ mb: 1 }}
-                />
-              )}
-
-              <Typography
-                variant={viewingStory.mediaType === 'text' ? 'h6' : 'body1'}
-                fontWeight={viewingStory.mediaType === 'text' ? 800 : 600}
-                align="center"
-                sx={{
-                  lineHeight: 1.45,
-                  maxWidth: 340,
-                  textShadow: '0 1px 8px rgba(0,0,0,0.45)',
-                }}
-              >
-                {viewingStory.caption}
-              </Typography>
-
-              {viewingStory.music?.title && (
-                <Chip
-                  size="small"
-                  icon={<Music size={13} />}
-                  label={
-                    viewingStory.music.artist
-                      ? `${viewingStory.music.title} • ${viewingStory.music.artist}`
-                      : viewingStory.music.title
-                  }
+                <Typography
+                  variant="h5"
+                  fontWeight={800}
                   sx={{
-                    mt: 2,
-                    maxWidth: '92%',
-                    bgcolor: 'rgba(255,253,249,0.16)',
-                    color: '#FFFDF9',
-                    fontWeight: 700,
-                    '& .MuiChip-icon': { color: '#FBBF24' },
+                    color: '#FFFFFF',
+                    lineHeight: 1.4,
+                    textShadow: '0 2px 14px rgba(0,0,0,0.45)',
                   }}
-                />
+                >
+                  {viewingStory.caption}
+                </Typography>
+              </Box>
+            )}
+
+            {/* BOTTOM OVERLAY: DISH TAG + CAPTION + LIKE */}
+            <Box sx={{ position: 'relative', zIndex: 6, px: 2, pb: 2, pt: 1 }}>
+              {(viewingStory.dishName || viewingStory.rating) && (
+                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" sx={{ mb: 1 }}>
+                  {viewingStory.dishName && (
+                    <Chip
+                      size="small"
+                      icon={<Coffee size={12} />}
+                      label={viewingStory.dishName}
+                      sx={{
+                        height: 24,
+                        bgcolor: 'rgba(255,255,255,0.18)',
+                        backdropFilter: 'blur(8px)',
+                        color: '#FFFFFF',
+                        fontWeight: 700,
+                        fontSize: '0.72rem',
+                        '& .MuiChip-icon': { color: '#FDE68A' },
+                      }}
+                    />
+                  )}
+                  {viewingStory.rating && (
+                    <Chip
+                      size="small"
+                      icon={<Star size={12} fill="#FBBF24" color="#FBBF24" />}
+                      label={`${Number(viewingStory.rating).toFixed(1)}`}
+                      sx={{
+                        height: 24,
+                        bgcolor: 'rgba(255,255,255,0.18)',
+                        backdropFilter: 'blur(8px)',
+                        color: '#FFFFFF',
+                        fontWeight: 700,
+                        fontSize: '0.72rem',
+                      }}
+                    />
+                  )}
+                </Stack>
               )}
-            </Box>
 
-            {/* Story Footer: One Like Per User Per Story */}
-            <Stack
-              direction="row"
-              justifyContent="space-between"
-              alignItems="center"
-              sx={{ px: 2, py: 1.5, zIndex: 6, bgcolor: 'rgba(0,0,0,0.22)' }}
-            >
-              <Button
-                size="small"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleLikeStory(viewingStory._id);
-                }}
-                startIcon={
+              {viewingStory.mediaType !== 'text' && viewingStory.mediaUrl && viewingStory.caption && (
+                <Typography
+                  variant="body2"
+                  sx={{
+                    color: '#FFFFFF',
+                    fontWeight: 500,
+                    lineHeight: 1.42,
+                    mb: 1.5,
+                    textShadow: '0 1px 6px rgba(0,0,0,0.85)',
+                  }}
+                >
+                  {viewingStory.caption}
+                </Typography>
+              )}
+
+              <Stack direction="row" justifyContent="space-between" alignItems="center">
+                <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.72)', fontWeight: 600 }}>
+                  Story {activeStoryIndex + 1} of {orderedStories.length} • Double-tap to ❤️
+                </Typography>
+
+                <IconButton
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleLikeStory(viewingStory._id);
+                  }}
+                  sx={{
+                    px: 1.5,
+                    py: 0.65,
+                    borderRadius: 99,
+                    bgcolor: viewerHasLiked ? 'rgba(239,68,68,0.28)' : 'rgba(255,255,255,0.16)',
+                    backdropFilter: 'blur(8px)',
+                    color: '#FFFFFF',
+                    gap: 0.75,
+                    '&:hover': {
+                      bgcolor: viewerHasLiked ? 'rgba(239,68,68,0.38)' : 'rgba(255,255,255,0.26)',
+                    },
+                  }}
+                >
                   <Heart
-                    size={17}
+                    size={19}
                     fill={viewerHasLiked ? '#EF4444' : 'none'}
-                    color={viewerHasLiked ? '#EF4444' : '#FFFDF9'}
+                    color={viewerHasLiked ? '#EF4444' : '#FFFFFF'}
                   />
-                }
-                sx={{
-                  color: '#FFFDF9',
-                  fontWeight: 800,
-                  borderRadius: 99,
-                  px: 1.5,
-                  bgcolor: viewerHasLiked ? 'rgba(239,68,68,0.22)' : 'rgba(255,253,249,0.12)',
-                }}
-              >
-                {viewingStory.likesCount || 0} {viewerHasLiked ? 'Liked' : 'Like'}
-              </Button>
-
-              <Typography variant="caption" sx={{ color: 'rgba(255,253,249,0.75)' }}>
-                {activeStoryIndex + 1} / {orderedStories.length}
-              </Typography>
-            </Stack>
+                  <Typography variant="caption" fontWeight={800} sx={{ color: '#FFFFFF' }}>
+                    {viewingStory.likesCount || 0}
+                  </Typography>
+                </IconButton>
+              </Stack>
+            </Box>
           </Box>
         )}
       </Dialog>
 
-      {/* Create / Edit Story Modal */}
+      {/* ==================== INSTAGRAM 9:16 STORY STUDIO (CREATE / EDIT) ==================== */}
       <Dialog
         open={storyModalOpen}
-        onClose={() => !submitting && setStoryModalOpen(false)}
-        maxWidth="sm"
-        fullWidth
+        onClose={closeStudioModal}
+        maxWidth={false}
         PaperProps={{
           sx: {
-            borderRadius: 3.5,
-            bgcolor: CHAI_UI.canvas,
-            border: `1px solid ${CHAI_UI.border}`,
+            width: { xs: '100vw', sm: 420 },
+            height: { xs: '100dvh', sm: 740 },
+            maxWidth: '100vw',
+            maxHeight: { xs: '100dvh', sm: '94vh' },
+            m: { xs: 0, sm: 2 },
+            borderRadius: { xs: 0, sm: 4 },
+            overflow: 'hidden',
+            bgcolor: '#09090B',
+            color: '#FFFFFF',
+            boxShadow: '0 25px 60px rgba(0,0,0,0.65)',
+          },
+        }}
+        slotProps={{
+          backdrop: {
+            sx: { backgroundColor: 'rgba(0, 0, 0, 0.88)', backdropFilter: 'blur(8px)' },
           },
         }}
       >
-        <Box component="form" onSubmit={handleSaveStory} sx={{ p: { xs: 2, sm: 3 } }}>
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }}>
-            <Box>
-              <Typography variant="h6" fontWeight={800} sx={{ color: CHAI_UI.ink }}>
-                {editingStoryId ? 'Edit Your Tapri Story' : 'Post a Chai Tapri Story'}
-              </Typography>
-              <Typography variant="caption" sx={{ color: CHAI_UI.inkMuted }}>
-                Photo, 30s video ya text vibe share karein
-              </Typography>
-            </Box>
-            <IconButton onClick={() => setStoryModalOpen(false)} disabled={submitting}>
-              <X size={18} />
-            </IconButton>
-          </Stack>
+        <Box
+          component="form"
+          onSubmit={handleSaveStory}
+          sx={{
+            position: 'relative',
+            width: '100%',
+            height: '100%',
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'space-between',
+            overflow: 'hidden',
+            background:
+              storyForm.mediaType === 'text' || !storyForm.mediaUrl
+                ? getGradientForHex(storyForm.bgColor)
+                : '#09090B',
+          }}
+        >
+          {/* LIVE FULL-BLEED MEDIA PREVIEW IN STUDIO */}
+          {storyForm.mediaType === 'video' && storyForm.mediaUrl ? (
+            <Box
+              component="video"
+              src={storyForm.mediaUrl}
+              autoPlay
+              loop
+              muted
+              playsInline
+              sx={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                zIndex: 1,
+              }}
+            />
+          ) : storyForm.mediaType === 'image' && storyForm.mediaUrl ? (
+            <Box
+              component="img"
+              src={storyForm.mediaUrl}
+              alt="Story preview"
+              sx={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                zIndex: 1,
+              }}
+            />
+          ) : null}
 
-          {feedbackMsg && (
-            <Alert severity="warning" sx={{ mb: 2, borderRadius: 2 }}>
-              {feedbackMsg}
-            </Alert>
-          )}
+          {/* TOP & BOTTOM STUDIO SCRIMS */}
+          <Box
+            sx={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 120,
+              background: 'linear-gradient(180deg, rgba(0,0,0,0.7) 0%, rgba(0,0,0,0) 100%)',
+              zIndex: 2,
+              pointerEvents: 'none',
+            }}
+          />
+          <Box
+            sx={{
+              position: 'absolute',
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: 250,
+              background:
+                'linear-gradient(0deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.55) 60%, rgba(0,0,0,0) 100%)',
+              zIndex: 2,
+              pointerEvents: 'none',
+            }}
+          />
 
-          <Stack spacing={1.75}>
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
-              <TextField
-                required
-                fullWidth
-                size="small"
-                label="Your Name"
-                value={storyForm.userName}
-                onChange={(e) => setStoryForm((p) => ({ ...p, userName: e.target.value }))}
-              />
-              <TextField
-                fullWidth
-                size="small"
-                label="Phone (For Edit/Delete Owner Check)"
-                placeholder="10-digit mobile"
-                value={storyForm.userPhone}
-                onChange={(e) => setStoryForm((p) => ({ ...p, userPhone: e.target.value }))}
-              />
-            </Stack>
+          {/* TOP BAR: CLOSE + LIVE NAME/MUSIC PREVIEW + INSTAGRAM TOOL ICONS */}
+          <Box sx={{ position: 'relative', zIndex: 6, p: 1.5 }}>
+            <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={1}>
+              {/* Left: Close + Live Header Preview */}
+              <Stack direction="row" spacing={1} alignItems="center" sx={{ minWidth: 0, flex: 1 }}>
+                <IconButton
+                  onClick={closeStudioModal}
+                  disabled={submitting}
+                  size="small"
+                  sx={{
+                    bgcolor: 'rgba(0,0,0,0.45)',
+                    color: '#FFFFFF',
+                    backdropFilter: 'blur(6px)',
+                    '&:hover': { bgcolor: 'rgba(0,0,0,0.7)' },
+                  }}
+                >
+                  <X size={20} />
+                </IconButton>
 
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems="center">
-              <TextField
-                fullWidth
-                size="small"
-                label="Chai / Dish Name (Optional)"
-                placeholder="e.g. Kulhad Adrak Chai"
-                value={storyForm.dishName}
-                onChange={(e) => setStoryForm((p) => ({ ...p, dishName: e.target.value }))}
-              />
-              <Box sx={{ flexShrink: 0 }}>
-                <Typography variant="caption" display="block" sx={{ color: CHAI_UI.inkMuted, fontWeight: 700 }}>
-                  Rating
-                </Typography>
-                <Rating
-                  value={Number(storyForm.rating) || 5}
-                  onChange={(_, val) => setStoryForm((p) => ({ ...p, rating: val || 5 }))}
-                />
-              </Box>
-            </Stack>
-
-            <Box>
-              <Typography variant="caption" fontWeight={800} sx={{ color: CHAI_UI.inkMuted, mb: 0.75 }} display="block">
-                Story Format
-              </Typography>
-              <ToggleButtonGroup
-                exclusive
-                size="small"
-                value={storyForm.mediaType}
-                onChange={(_, val) => {
-                  if (val) setStoryForm((p) => ({ ...p, mediaType: val }));
-                }}
-              >
-                <ToggleButton value="image" sx={{ fontWeight: 700, px: 1.5 }}>
-                  <ImageIcon size={15} style={{ marginRight: 6 }} />
-                  Photo
-                </ToggleButton>
-                <ToggleButton value="video" sx={{ fontWeight: 700, px: 1.5 }}>
-                  <Video size={15} style={{ marginRight: 6 }} />
-                  Video (Max 30s)
-                </ToggleButton>
-                <ToggleButton value="text" sx={{ fontWeight: 700, px: 1.5 }}>
-                  <Type size={15} style={{ marginRight: 6 }} />
-                  Text Card
-                </ToggleButton>
-              </ToggleButtonGroup>
-            </Box>
-
-            {(storyForm.mediaType === 'image' || storyForm.mediaType === 'video') && (
-              <Paper
-                elevation={0}
-                sx={{
-                  p: 1.5,
-                  borderRadius: 2.5,
-                  bgcolor: CHAI_UI.warmSurface,
-                  border: `1px dashed ${CHAI_UI.border}`,
-                }}
-              >
-                <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap">
-                  <Button
-                    component="label"
-                    size="small"
-                    variant="outlined"
-                    disabled={uploadingMedia}
-                    sx={{
-                      borderColor: CHAI_UI.primary,
-                      color: CHAI_UI.primary,
-                      fontWeight: 800,
-                      borderRadius: 2,
-                    }}
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography
+                    variant="subtitle2"
+                    fontWeight={700}
+                    noWrap
+                    sx={{ color: '#FFFFFF', fontSize: '0.84rem', lineHeight: 1.2 }}
                   >
-                    {uploadingMedia
-                      ? 'Uploading to Cloudinary...'
-                      : storyForm.mediaType === 'video'
-                        ? 'Choose Video (<=30s)'
-                        : 'Choose Photo'}
-                    <input
-                      type="file"
-                      hidden
-                      accept={storyForm.mediaType === 'video' ? 'video/*' : 'image/*'}
-                      onChange={handlePhoneMediaChange}
-                    />
-                  </Button>
-
-                  {storyForm.mediaUrl && (
-                    <Typography variant="caption" sx={{ color: 'success.main', fontWeight: 700 }}>
-                      Media ready
+                    {storyForm.userName.trim() || (editingStoryId ? 'Edit Story' : 'Your Story')}
+                  </Typography>
+                  {storyForm.music?.title ? (
+                    <Stack
+                      direction="row"
+                      spacing={0.5}
+                      alignItems="center"
+                      onClick={() => setStudioSheet('music')}
+                      sx={{ cursor: 'pointer', mt: 0.2 }}
+                    >
+                      <MusicEqualizer color="#FDE68A" size={10} />
+                      <Typography variant="caption" noWrap sx={{ color: '#FDE68A', fontWeight: 600 }}>
+                        {storyForm.music.title}
+                      </Typography>
+                    </Stack>
+                  ) : (
+                    <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.68)', fontSize: '0.68rem' }}>
+                      {activeDurationObj.fullLabel}
                     </Typography>
                   )}
-                </Stack>
+                </Box>
+              </Stack>
 
-                {storyForm.mediaType === 'video' && storyForm.mediaUrl && (
-                  <Box
-                    component="video"
-                    src={storyForm.mediaUrl}
-                    controls
-                    sx={{ mt: 1.25, width: '100%', maxHeight: 160, borderRadius: 2 }}
-                  />
-                )}
-                {storyForm.mediaType === 'image' && storyForm.mediaUrl && (
-                  <Box
-                    component="img"
-                    src={storyForm.mediaUrl}
-                    alt="Story preview"
-                    sx={{ mt: 1.25, width: '100%', maxHeight: 160, objectFit: 'cover', borderRadius: 2 }}
-                  />
-                )}
-              </Paper>
-            )}
+              {/* Right: Instagram Toolbar Icons (+ Media, Music, Dish, Theme, Timer) */}
+              <Stack direction="row" spacing={0.75} alignItems="center">
+                <Tooltip title="Select Photo or Video (+)">
+                  <IconButton
+                    onClick={() => triggerMediaPicker('image/*,video/*')}
+                    disabled={uploadingMedia}
+                    size="small"
+                    sx={{
+                      bgcolor: 'rgba(0,0,0,0.48)',
+                      color: '#FFFFFF',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                      '&:hover': { bgcolor: 'rgba(255,255,255,0.2)' },
+                    }}
+                  >
+                    <Plus size={18} />
+                  </IconButton>
+                </Tooltip>
 
-            <TextField
-              required
-              fullWidth
-              multiline
-              rows={3}
-              size="small"
-              label="Caption / Review"
-              placeholder="Chai kaisi lagi ya late-night tapri vibe share karein..."
-              value={storyForm.caption}
-              onChange={(e) => setStoryForm((p) => ({ ...p, caption: e.target.value }))}
-            />
+                <Tooltip title="Add / Change Music">
+                  <IconButton
+                    onClick={() => setStudioSheet((s) => (s === 'music' ? null : 'music'))}
+                    size="small"
+                    sx={{
+                      bgcolor: storyForm.music?.title ? '#D97706' : 'rgba(0,0,0,0.48)',
+                      color: '#FFFFFF',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                      '&:hover': { bgcolor: '#B45309' },
+                    }}
+                  >
+                    <Music size={17} />
+                  </IconButton>
+                </Tooltip>
 
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
-              <TextField
-                select
-                fullWidth
-                size="small"
-                label="Story Duration"
-                value={storyForm.durationMinutes}
-                onChange={(e) =>
-                  setStoryForm((p) => ({ ...p, durationMinutes: Number(e.target.value) }))
-                }
-              >
-                {DURATION_OPTIONS.map((opt) => (
-                  <MenuItem key={opt.minutes} value={opt.minutes}>
-                    {opt.label}
-                  </MenuItem>
-                ))}
-              </TextField>
+                <Tooltip title="Text Story Mode (Aa)">
+                  <IconButton
+                    onClick={() =>
+                      setStoryForm((p) => ({
+                        ...p,
+                        mediaType: p.mediaType === 'text' ? 'image' : 'text',
+                      }))
+                    }
+                    size="small"
+                    sx={{
+                      bgcolor: storyForm.mediaType === 'text' ? '#9A3412' : 'rgba(0,0,0,0.48)',
+                      color: '#FFFFFF',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                    }}
+                  >
+                    <Type size={17} />
+                  </IconButton>
+                </Tooltip>
 
-              <TextField
-                select
-                fullWidth
-                size="small"
-                label="Background Theme"
-                value={storyForm.bgColor}
-                onChange={(e) => setStoryForm((p) => ({ ...p, bgColor: e.target.value }))}
-              >
-                {TAPRI_CARD_COLORS.map((c) => (
-                  <MenuItem key={c.hex} value={c.hex}>
-                    {c.label}
-                  </MenuItem>
-                ))}
-              </TextField>
+                <Tooltip title="Dish Tag & Rating">
+                  <IconButton
+                    onClick={() => setStudioSheet((s) => (s === 'dish' ? null : 'dish'))}
+                    size="small"
+                    sx={{
+                      bgcolor: storyForm.dishName ? '#9A3412' : 'rgba(0,0,0,0.48)',
+                      color: '#FFFFFF',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                    }}
+                  >
+                    <Coffee size={17} />
+                  </IconButton>
+                </Tooltip>
+
+                <Tooltip title="Theme Color">
+                  <IconButton
+                    onClick={handleCycleThemeColor}
+                    size="small"
+                    sx={{
+                      bgcolor: 'rgba(0,0,0,0.48)',
+                      color: '#FFFFFF',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                    }}
+                  >
+                    <Palette size={17} />
+                  </IconButton>
+                </Tooltip>
+
+                <Tooltip title="Story Duration">
+                  <IconButton
+                    onClick={() => setStudioSheet((s) => (s === 'duration' ? null : 'duration'))}
+                    size="small"
+                    sx={{
+                      bgcolor: 'rgba(0,0,0,0.48)',
+                      color: '#FFFFFF',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                    }}
+                  >
+                    <Clock size={17} />
+                  </IconButton>
+                </Tooltip>
+              </Stack>
             </Stack>
 
-            <TextField
-              select
-              fullWidth
-              size="small"
-              label="Background Music"
-              value={storyForm.musicTrackId}
-              onChange={(e) => handleMusicPresetChange(e.target.value)}
-            >
-              {MUSIC_PRESETS.map((m) => (
-                <MenuItem key={m.id || 'none'} value={m.id}>
-                  {m.artist ? `${m.title} — ${m.artist}` : m.title}
-                </MenuItem>
-              ))}
-            </TextField>
-
-            <Stack direction="row" justifyContent="flex-end" spacing={1} sx={{ pt: 1 }}>
-              <Button
-                onClick={() => setStoryModalOpen(false)}
-                disabled={submitting}
-                sx={{ color: CHAI_UI.inkMuted, fontWeight: 700 }}
+            {feedbackMsg && (
+              <Alert
+                severity="warning"
+                onClose={() => setFeedbackMsg('')}
+                sx={{ mt: 1.25, borderRadius: 2.5, py: 0.25 }}
               >
-                Cancel
-              </Button>
+                {feedbackMsg}
+              </Alert>
+            )}
+          </Box>
+
+          {/* CENTER STAGE: + PICKER (IF NO MEDIA YET) OR TEXT STORY PREVIEW */}
+          <Box
+            sx={{
+              position: 'relative',
+              zIndex: 4,
+              flex: 1,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              px: 3,
+            }}
+          >
+            {uploadingMedia ? (
+              <Stack alignItems="center" spacing={1.5}>
+                <CircularProgress size={42} sx={{ color: '#FBBF24' }} />
+                <Typography variant="body2" fontWeight={700} sx={{ color: '#FFFFFF' }}>
+                  Uploading your story media...
+                </Typography>
+              </Stack>
+            ) : storyForm.mediaType === 'text' ? (
+              <Box sx={{ width: '100%', textAlign: 'center' }}>
+                <TextField
+                  multiline
+                  fullWidth
+                  maxRows={5}
+                  placeholder="Tap to type your Chai Tapri vibe..."
+                  value={storyForm.caption}
+                  onChange={(e) => setStoryForm((p) => ({ ...p, caption: e.target.value }))}
+                  variant="standard"
+                  InputProps={{
+                    disableUnderline: true,
+                    sx: {
+                      color: '#FFFFFF',
+                      fontSize: '1.45rem',
+                      fontWeight: 800,
+                      textAlign: 'center',
+                      '& textarea': { textAlign: 'center', lineHeight: 1.38 },
+                    },
+                  }}
+                />
+              </Box>
+            ) : !storyForm.mediaUrl ? (
+              <Stack alignItems="center" spacing={2}>
+                <Box
+                  onClick={() => triggerMediaPicker('image/*,video/*')}
+                  sx={{
+                    width: 108,
+                    height: 108,
+                    borderRadius: '50%',
+                    background: 'rgba(255,255,255,0.14)',
+                    border: '2px dashed rgba(255,255,255,0.65)',
+                    backdropFilter: 'blur(10px)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                    transition: 'transform 0.16s ease, background 0.16s ease',
+                    '&:hover': {
+                      transform: 'scale(1.06)',
+                      background: 'rgba(255,255,255,0.22)',
+                    },
+                  }}
+                >
+                  <Plus size={38} color="#FFFFFF" strokeWidth={2.4} />
+                </Box>
+
+                <Box textAlign="center">
+                  <Typography variant="subtitle1" fontWeight={800} sx={{ color: '#FFFFFF' }}>
+                    Tap + to add Photo or Video
+                  </Typography>
+                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.75)' }}>
+                    Photos up to 5MB • Reels/Video up to 30s
+                  </Typography>
+                </Box>
+
+                {/* Quick Media & Music Pills */}
+                <Stack direction="row" spacing={1} flexWrap="wrap" justifyContent="center">
+                  <Button
+                    size="small"
+                    startIcon={<ImageIcon size={15} />}
+                    onClick={() => triggerMediaPicker('image/*')}
+                    sx={{
+                      bgcolor: 'rgba(255,255,255,0.16)',
+                      color: '#FFFFFF',
+                      fontWeight: 700,
+                      borderRadius: 99,
+                      px: 1.5,
+                      textTransform: 'none',
+                      '&:hover': { bgcolor: 'rgba(255,255,255,0.26)' },
+                    }}
+                  >
+                    Photo
+                  </Button>
+                  <Button
+                    size="small"
+                    startIcon={<Video size={15} />}
+                    onClick={() => triggerMediaPicker('video/*')}
+                    sx={{
+                      bgcolor: 'rgba(255,255,255,0.16)',
+                      color: '#FFFFFF',
+                      fontWeight: 700,
+                      borderRadius: 99,
+                      px: 1.5,
+                      textTransform: 'none',
+                      '&:hover': { bgcolor: 'rgba(255,255,255,0.26)' },
+                    }}
+                  >
+                    Video (30s)
+                  </Button>
+                  <Button
+                    size="small"
+                    startIcon={<Music size={15} />}
+                    onClick={() => setStudioSheet('music')}
+                    sx={{
+                      bgcolor: 'rgba(251,191,36,0.22)',
+                      color: '#FDE68A',
+                      fontWeight: 700,
+                      borderRadius: 99,
+                      px: 1.5,
+                      textTransform: 'none',
+                      '&:hover': { bgcolor: 'rgba(251,191,36,0.34)' },
+                    }}
+                  >
+                    Music
+                  </Button>
+                </Stack>
+              </Stack>
+            ) : null}
+          </Box>
+
+          {/* BOTTOM COMPOSER BAR: CAPTION + NAME + SHARE TO STORY */}
+          <Box sx={{ position: 'relative', zIndex: 6, p: 1.75 }}>
+            {storyForm.dishName && (
+              <Chip
+                size="small"
+                icon={<Coffee size={12} />}
+                label={`${storyForm.dishName} • ★ ${storyForm.rating}`}
+                onDelete={() => setStoryForm((p) => ({ ...p, dishName: '' }))}
+                sx={{
+                  mb: 1,
+                  bgcolor: 'rgba(255,255,255,0.18)',
+                  color: '#FFFFFF',
+                  fontWeight: 700,
+                  backdropFilter: 'blur(8px)',
+                  '& .MuiChip-icon': { color: '#FDE68A' },
+                  '& .MuiChip-deleteIcon': { color: 'rgba(255,255,255,0.75)' },
+                }}
+              />
+            )}
+
+            {storyForm.mediaType !== 'text' && (
+              <TextField
+                fullWidth
+                size="small"
+                placeholder="Write a caption... (e.g. Kadak Kulhad Chai vibe!)"
+                value={storyForm.caption}
+                onChange={(e) => setStoryForm((p) => ({ ...p, caption: e.target.value }))}
+                sx={{
+                  mb: 1,
+                  '& .MuiOutlinedInput-root': {
+                    bgcolor: 'rgba(0,0,0,0.48)',
+                    backdropFilter: 'blur(10px)',
+                    color: '#FFFFFF',
+                    borderRadius: 3,
+                    fontSize: '0.88rem',
+                    '& fieldset': { borderColor: 'rgba(255,255,255,0.24)' },
+                    '&:hover fieldset': { borderColor: 'rgba(255,255,255,0.45)' },
+                    '&.Mui-focused fieldset': { borderColor: '#FBBF24' },
+                  },
+                }}
+              />
+            )}
+
+            <Stack direction="row" spacing={1} alignItems="center">
+              <TextField
+                required
+                size="small"
+                placeholder="Your Name *"
+                value={storyForm.userName}
+                onChange={(e) => setStoryForm((p) => ({ ...p, userName: e.target.value }))}
+                sx={{
+                  flex: 1,
+                  '& .MuiOutlinedInput-root': {
+                    bgcolor: 'rgba(0,0,0,0.48)',
+                    backdropFilter: 'blur(10px)',
+                    color: '#FFFFFF',
+                    borderRadius: 99,
+                    fontSize: '0.84rem',
+                    '& fieldset': { borderColor: 'rgba(255,255,255,0.24)' },
+                    '&.Mui-focused fieldset': { borderColor: '#FBBF24' },
+                  },
+                }}
+              />
+
               <Button
                 type="submit"
                 variant="contained"
                 disabled={submitting || uploadingMedia}
+                endIcon={<Send size={15} />}
                 sx={{
-                  bgcolor: CHAI_UI.primary,
+                  bgcolor: '#FFFFFF',
+                  color: '#09090B',
                   fontWeight: 800,
-                  borderRadius: 2.5,
-                  px: 2.5,
-                  '&:hover': { bgcolor: CHAI_UI.primaryHover },
+                  borderRadius: 99,
+                  px: 2.25,
+                  py: 0.9,
+                  textTransform: 'none',
+                  flexShrink: 0,
+                  '&:hover': { bgcolor: '#FEF3C7' },
+                  '&.Mui-disabled': { bgcolor: 'rgba(255,255,255,0.45)', color: '#18181B' },
                 }}
               >
                 {submitting
-                  ? 'Saving...'
+                  ? 'Sharing...'
                   : editingStoryId
-                    ? 'Update Story'
+                    ? 'Update'
                     : 'Share Story'}
               </Button>
             </Stack>
-          </Stack>
+          </Box>
+
+          {/* SLIDE-UP INSTAGRAM MUSIC / DISH / DURATION SHEETS */}
+          {studioSheet && (
+            <Box
+              onClick={() => setStudioSheet(null)}
+              sx={{
+                position: 'absolute',
+                inset: 0,
+                bgcolor: 'rgba(0,0,0,0.55)',
+                backdropFilter: 'blur(4px)',
+                zIndex: 10,
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'flex-end',
+              }}
+            >
+              <Paper
+                onClick={(e) => e.stopPropagation()}
+                elevation={8}
+                sx={{
+                  bgcolor: '#18181B',
+                  color: '#FFFFFF',
+                  borderTopLeftRadius: 20,
+                  borderTopRightRadius: 20,
+                  p: 2,
+                  maxHeight: '72%',
+                  overflowY: 'auto',
+                  borderTop: '1px solid rgba(255,255,255,0.14)',
+                }}
+              >
+                <Box
+                  sx={{
+                    width: 40,
+                    height: 4,
+                    borderRadius: 99,
+                    bgcolor: 'rgba(255,255,255,0.3)',
+                    mx: 'auto',
+                    mb: 1.5,
+                  }}
+                />
+
+                {studioSheet === 'music' && (
+                  <Box>
+                    <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1.5 }}>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <Music size={18} color="#FBBF24" />
+                        <Typography variant="subtitle1" fontWeight={800}>
+                          Add Music to Story
+                        </Typography>
+                      </Stack>
+                      <IconButton
+                        size="small"
+                        onClick={() => {
+                          stopPreviewAudio();
+                          setStudioSheet(null);
+                        }}
+                        sx={{ color: 'rgba(255,255,255,0.7)' }}
+                      >
+                        <X size={18} />
+                      </IconButton>
+                    </Stack>
+
+                    <Stack spacing={1}>
+                      {MUSIC_PRESETS.map((track) => {
+                        const isSelected = storyForm.musicTrackId === track.id;
+                        const isPlaying = previewPlayingId === track.id;
+                        return (
+                          <Paper
+                            key={track.id || 'none'}
+                            onClick={() => handleMusicPresetSelect(track)}
+                            sx={{
+                              p: 1.25,
+                              borderRadius: 2.5,
+                              bgcolor: isSelected
+                                ? 'rgba(251, 191, 36, 0.16)'
+                                : 'rgba(255,255,255,0.06)',
+                              border: isSelected
+                                ? '1px solid #FBBF24'
+                                : '1px solid rgba(255,255,255,0.08)',
+                              color: '#FFFFFF',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 1.5,
+                              '&:hover': { bgcolor: 'rgba(255,255,255,0.12)' },
+                            }}
+                          >
+                            <Stack direction="row" spacing={1.25} alignItems="center" sx={{ minWidth: 0 }}>
+                              <Box
+                                sx={{
+                                  width: 40,
+                                  height: 40,
+                                  borderRadius: 2,
+                                  bgcolor: track.id ? '#9A3412' : 'rgba(255,255,255,0.1)',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {isPlaying ? (
+                                  <MusicEqualizer color="#FBBF24" size={16} />
+                                ) : (
+                                  <Music size={17} color={track.id ? '#FDE68A' : '#A1A1AA'} />
+                                )}
+                              </Box>
+                              <Box sx={{ minWidth: 0 }}>
+                                <Typography variant="body2" fontWeight={700} noWrap>
+                                  {track.title}
+                                </Typography>
+                                <Typography
+                                  variant="caption"
+                                  noWrap
+                                  sx={{ color: 'rgba(255,255,255,0.65)', display: 'block' }}
+                                >
+                                  {track.artist}
+                                </Typography>
+                              </Box>
+                            </Stack>
+
+                            <Stack direction="row" spacing={0.75} alignItems="center" sx={{ flexShrink: 0 }}>
+                              {track.audioUrl && (
+                                <IconButton
+                                  size="small"
+                                  onClick={(e) => handleTogglePreviewMusic(track, e)}
+                                  sx={{
+                                    bgcolor: 'rgba(255,255,255,0.12)',
+                                    color: '#FFFFFF',
+                                    '&:hover': { bgcolor: 'rgba(255,255,255,0.22)' },
+                                  }}
+                                >
+                                  {isPlaying ? <Pause size={14} /> : <Play size={14} />}
+                                </IconButton>
+                              )}
+                              {isSelected && <Check size={17} color="#FBBF24" />}
+                            </Stack>
+                          </Paper>
+                        );
+                      })}
+                    </Stack>
+                  </Box>
+                )}
+
+                {studioSheet === 'dish' && (
+                  <Stack spacing={1.75}>
+                    <Stack direction="row" justifyContent="space-between" alignItems="center">
+                      <Typography variant="subtitle1" fontWeight={800}>
+                        Dish Tag, Rating &amp; Owner Phone
+                      </Typography>
+                      <IconButton
+                        size="small"
+                        onClick={() => setStudioSheet(null)}
+                        sx={{ color: 'rgba(255,255,255,0.7)' }}
+                      >
+                        <X size={18} />
+                      </IconButton>
+                    </Stack>
+
+                    <TextField
+                      fullWidth
+                      size="small"
+                      label="Chai / Dish Name (Optional)"
+                      placeholder="e.g. Kulhad Adrak Chai"
+                      value={storyForm.dishName}
+                      onChange={(e) => setStoryForm((p) => ({ ...p, dishName: e.target.value }))}
+                      sx={{
+                        '& .MuiInputLabel-root': { color: 'rgba(255,255,255,0.7)' },
+                        '& .MuiOutlinedInput-root': {
+                          color: '#FFFFFF',
+                          '& fieldset': { borderColor: 'rgba(255,255,255,0.25)' },
+                        },
+                      }}
+                    />
+
+                    <Box>
+                      <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.7)' }} display="block">
+                        Tapri Rating
+                      </Typography>
+                      <Rating
+                        value={Number(storyForm.rating) || 5}
+                        onChange={(_, val) => setStoryForm((p) => ({ ...p, rating: val || 5 }))}
+                      />
+                    </Box>
+
+                    <TextField
+                      fullWidth
+                      size="small"
+                      label="Phone (Optional — Edit/Delete Ownership)"
+                      placeholder="10-digit mobile"
+                      value={storyForm.userPhone}
+                      onChange={(e) => setStoryForm((p) => ({ ...p, userPhone: e.target.value }))}
+                      sx={{
+                        '& .MuiInputLabel-root': { color: 'rgba(255,255,255,0.7)' },
+                        '& .MuiOutlinedInput-root': {
+                          color: '#FFFFFF',
+                          '& fieldset': { borderColor: 'rgba(255,255,255,0.25)' },
+                        },
+                      }}
+                    />
+
+                    <Button
+                      fullWidth
+                      variant="contained"
+                      onClick={() => setStudioSheet(null)}
+                      sx={{
+                        bgcolor: '#FBBF24',
+                        color: '#09090B',
+                        fontWeight: 800,
+                        borderRadius: 2.5,
+                        '&:hover': { bgcolor: '#F59E0B' },
+                      }}
+                    >
+                      Done
+                    </Button>
+                  </Stack>
+                )}
+
+                {studioSheet === 'duration' && (
+                  <Stack spacing={1.25}>
+                    <Stack direction="row" justifyContent="space-between" alignItems="center">
+                      <Typography variant="subtitle1" fontWeight={800}>
+                        Story Visibility Duration
+                      </Typography>
+                      <IconButton
+                        size="small"
+                        onClick={() => setStudioSheet(null)}
+                        sx={{ color: 'rgba(255,255,255,0.7)' }}
+                      >
+                        <X size={18} />
+                      </IconButton>
+                    </Stack>
+
+                    <TextField
+                      select
+                      fullWidth
+                      size="small"
+                      value={storyForm.durationMinutes}
+                      onChange={(e) => {
+                        setStoryForm((p) => ({ ...p, durationMinutes: Number(e.target.value) }));
+                        setStudioSheet(null);
+                      }}
+                      sx={{
+                        '& .MuiOutlinedInput-root': {
+                          color: '#FFFFFF',
+                          '& fieldset': { borderColor: 'rgba(255,255,255,0.25)' },
+                        },
+                      }}
+                    >
+                      {DURATION_OPTIONS.map((opt) => (
+                        <MenuItem key={opt.minutes} value={opt.minutes}>
+                          {opt.fullLabel}
+                        </MenuItem>
+                      ))}
+                    </TextField>
+                  </Stack>
+                )}
+              </Paper>
+            </Box>
+          )}
         </Box>
       </Dialog>
     </Box>
