@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Box,
   Paper,
@@ -26,6 +26,8 @@ import {
   InputLabel,
   Tooltip,
   Alert,
+  Divider,
+  InputAdornment,
 } from '@mui/material';
 import {
   Add,
@@ -35,10 +37,22 @@ import {
   LocalOffer,
   InfoOutlined,
   ContentCopy,
+  Search,
+  CheckCircle,
 } from '@mui/icons-material';
+
+function formatRuleBadge(rule) {
+  if (!rule) return '';
+  const skuTag = rule.sku ? `[${rule.sku}] ` : '';
+  const nameTag = rule.productName || rule.sku || 'Item';
+  return rule.discountType === 'PERCENTAGE'
+    ? `${skuTag}${nameTag}: ${rule.discountValue}% OFF`
+    : `${skuTag}${nameTag}: ₹${rule.discountValue} OFF`;
+}
 
 export function CouponsTab({
   coupons = [],
+  products = [],
   couponForm,
   setCouponForm,
   erpApi,
@@ -49,8 +63,48 @@ export function CouponsTab({
   const [searchTerm, setSearchTerm] = useState('');
   const [tncModalCoupon, setTncModalCoupon] = useState(null);
 
+  // Fallback menu loader if products prop is not passed from AdminDashboardPanel
+  const [fetchedProducts, setFetchedProducts] = useState([]);
+  const [itemSearch, setItemSearch] = useState('');
+  const [rowDrafts, setRowDrafts] = useState({});
+
+  useEffect(() => {
+    if (Array.isArray(products) && products.length > 0) return;
+    let active = true;
+    erpApi
+      ?.getMenu?.({ includeUnavailable: true })
+      .then((res) => {
+        if (active && Array.isArray(res?.products)) {
+          setFetchedProducts(res.products);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [products, erpApi]);
+
+  const menuProducts = useMemo(
+    () => (Array.isArray(products) && products.length > 0 ? products : fetchedProducts),
+    [products, fetchedProducts]
+  );
+
+  const isItemWise = couponForm.discountType === 'ITEM_WISE';
+  const itemRules = Array.isArray(couponForm.itemRules) ? couponForm.itemRules : [];
+  const applyPerUnit = couponForm.applyPerUnit !== false;
   const oneTimePerUser = couponForm.oneTimePerUser ?? true;
   const termsText = couponForm.termsAndConditions ?? '';
+
+  const filteredMenuProducts = useMemo(() => {
+    const q = itemSearch.trim().toLowerCase();
+    if (!q) return menuProducts;
+    return menuProducts.filter((p) => {
+      const sku = String(p.sku || '').toLowerCase();
+      const name = String(p.name || '').toLowerCase();
+      const cat = String(p.category || '').toLowerCase();
+      return sku.includes(q) || name.includes(q) || cat.includes(q);
+    });
+  }, [menuProducts, itemSearch]);
 
   const stats = useMemo(() => {
     const total = coupons.length;
@@ -62,12 +116,92 @@ export function CouponsTab({
   const filteredCoupons = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     if (!q) return coupons;
-    return coupons.filter(
-      (c) =>
+    return coupons.filter((c) => {
+      const ruleMatch = (c.itemRules || []).some(
+        (r) =>
+          String(r.productName || '').toLowerCase().includes(q) ||
+          String(r.sku || '').toLowerCase().includes(q)
+      );
+      return (
         String(c.code || '').toLowerCase().includes(q) ||
-        String(c.termsAndConditions || '').toLowerCase().includes(q)
-    );
+        String(c.termsAndConditions || '').toLowerCase().includes(q) ||
+        ruleMatch
+      );
+    });
   }, [coupons, searchTerm]);
+
+  const getDraftForProduct = (prod, existingRule) => {
+    const key = String(prod._id || prod.id || prod.sku || prod.name);
+    if (rowDrafts[key]) return rowDrafts[key];
+    if (existingRule) {
+      return {
+        discountType: existingRule.discountType || 'FLAT',
+        discountValue: String(existingRule.discountValue ?? ''),
+      };
+    }
+    return { discountType: 'FLAT', discountValue: '' };
+  };
+
+  const setDraftForKey = (key, patch) => {
+    setRowDrafts((prev) => ({
+      ...prev,
+      [key]: {
+        discountType: prev[key]?.discountType || 'FLAT',
+        discountValue: prev[key]?.discountValue || '',
+        ...patch,
+      },
+    }));
+  };
+
+  const upsertItemRule = (prod, draft) => {
+    const val = Number(draft.discountValue);
+    if (!Number.isFinite(val) || val <= 0) {
+      showToast?.('warning', `${prod.name} ke liye 0 se zyada discount amount daalein.`);
+      return;
+    }
+    if (draft.discountType === 'PERCENTAGE' && val > 100) {
+      showToast?.('warning', 'Percentage discount 100% se zyada nahi ho sakta.');
+      return;
+    }
+
+    const pid = prod._id || prod.id ? String(prod._id || prod.id) : '';
+    const sku = String(prod.sku || '').trim().toUpperCase();
+    const nextRule = {
+      productId: pid,
+      sku,
+      productName: prod.name || sku,
+      productPrice: Number(prod.price || 0),
+      discountType: draft.discountType === 'PERCENTAGE' ? 'PERCENTAGE' : 'FLAT',
+      discountValue: val,
+    };
+
+    const existingIdx = itemRules.findIndex(
+      (r) =>
+        (pid && r.productId && String(r.productId) === pid) ||
+        (sku && r.sku && String(r.sku).toUpperCase() === sku)
+    );
+
+    const nextRules =
+      existingIdx >= 0
+        ? itemRules.map((r, idx) => (idx === existingIdx ? nextRule : r))
+        : [...itemRules, nextRule];
+
+    setCouponForm({ ...couponForm, itemRules: nextRules });
+    showToast?.('success', `${nextRule.productName} rule added!`);
+  };
+
+  const handleRemoveItemRule = (rule) => {
+    setCouponForm({
+      ...couponForm,
+      itemRules: itemRules.filter(
+        (r) =>
+          !(
+            (rule.productId && r.productId && String(r.productId) === String(rule.productId)) ||
+            (rule.sku && r.sku && String(r.sku).toUpperCase() === String(rule.sku).toUpperCase())
+          )
+      ),
+    });
+  };
 
   const handleCreateCoupon = async (e) => {
     e.preventDefault();
@@ -77,20 +211,44 @@ export function CouponsTab({
       return;
     }
 
+    if (isItemWise && itemRules.length === 0) {
+      showToast?.(
+        'warning',
+        'Item-Wise coupon ke liye kam se kam 1 item par discount add karein.'
+      );
+      return;
+    }
+
+    const cleanedRules = isItemWise
+      ? itemRules.map((r) => ({
+          ...(r.productId ? { productId: r.productId } : {}),
+          sku: String(r.sku || '').trim().toUpperCase(),
+          productName: r.productName,
+          discountType: r.discountType === 'PERCENTAGE' ? 'PERCENTAGE' : 'FLAT',
+          discountValue: Number(r.discountValue) || 0,
+        }))
+      : [];
+
+    const autoItemTerms = isItemWise
+      ? `Item-wise offer: ${cleanedRules.map(formatRuleBadge).join(', ')}. `
+      : '';
+
     setCreating(true);
     try {
       await erpApi.createCoupon({
         ...couponForm,
         code: cleanCode,
-        discountValue: Number(couponForm.discountValue) || 0,
+        discountValue: isItemWise ? 0 : Number(couponForm.discountValue) || 0,
         minOrderValue: Number(couponForm.minOrderValue) || 0,
         maxDiscount: Number(couponForm.maxDiscount) || 0,
         usageLimit: Number(couponForm.usageLimit) || 100,
         oneTimePerUser: Boolean(oneTimePerUser),
         perUserLimit: oneTimePerUser ? 1 : Number(couponForm.perUserLimit || 0),
+        applyPerUnit: Boolean(applyPerUnit),
+        itemRules: cleanedRules,
         termsAndConditions:
           termsText.trim() ||
-          `${
+          `${autoItemTerms}${
             oneTimePerUser ? 'Valid 1 time per user. ' : ''
           }Minimum order ₹${Number(couponForm.minOrderValue) || 0}.`,
       });
@@ -103,10 +261,14 @@ export function CouponsTab({
         maxDiscount: 100,
         firstOrderOnly: false,
         oneTimePerUser: true,
+        applyPerUnit: true,
+        itemRules: [],
         usageLimit: 100,
         expiryDate: '',
         termsAndConditions: '',
       });
+      setRowDrafts({});
+      setItemSearch('');
       showToast?.('success', `Coupon ${cleanCode} created successfully.`);
       await fetchAllData?.(true);
     } catch (err) {
@@ -142,7 +304,7 @@ export function CouponsTab({
         ))}
       </Box>
 
-      {/* Create Coupon Form with Terms & Conditions + 1-Time Per User */}
+      {/* Create Coupon Form with Item-Wise Rules + SKU Selection */}
       <Paper component="form" className="ck-card" sx={{ p: 2.25 }} onSubmit={handleCreateCoupon}>
         <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1.5 }}>
           <LocalOffer fontSize="small" color="primary" />
@@ -161,7 +323,7 @@ export function CouponsTab({
           <TextField
             size="small"
             required
-            label="Coupon Code (e.g. CHAI50)"
+            label="Coupon Code (e.g. TEA20)"
             value={couponForm.code || ''}
             onChange={(e) =>
               setCouponForm({ ...couponForm, code: e.target.value.toUpperCase() })
@@ -177,19 +339,37 @@ export function CouponsTab({
             >
               <MenuItem value="PERCENTAGE">Percentage (%)</MenuItem>
               <MenuItem value="FLAT">Flat (₹)</MenuItem>
+              <MenuItem value="ITEM_WISE">Item-Wise Custom Discount</MenuItem>
               <MenuItem value="BOGO">BOGO</MenuItem>
               <MenuItem value="COMBO">Combo Offer</MenuItem>
             </Select>
           </FormControl>
 
-          <TextField
-            size="small"
-            type="number"
-            inputProps={{ min: 0 }}
-            label="Discount Value"
-            value={couponForm.discountValue ?? 20}
-            onChange={(e) => setCouponForm({ ...couponForm, discountValue: e.target.value })}
-          />
+          {!isItemWise ? (
+            <TextField
+              size="small"
+              type="number"
+              inputProps={{ min: 0 }}
+              label="Discount Value"
+              value={couponForm.discountValue ?? 20}
+              onChange={(e) => setCouponForm({ ...couponForm, discountValue: e.target.value })}
+            />
+          ) : (
+            <Box
+              sx={{
+                display: 'flex',
+                alignItems: 'center',
+                px: 1.25,
+                borderRadius: 1,
+                bgcolor: '#FFFBEB',
+                border: '1px dashed #F59E0B',
+              }}
+            >
+              <Typography variant="caption" fontWeight={700} color="warning.dark">
+                {itemRules.length} item(s) selected neeche
+              </Typography>
+            </Box>
+          )}
 
           <TextField
             size="small"
@@ -204,7 +384,7 @@ export function CouponsTab({
             size="small"
             type="number"
             inputProps={{ min: 0 }}
-            label="Max Discount Cap ₹"
+            label="Max Discount Cap ₹ (0 = No Cap)"
             value={couponForm.maxDiscount ?? 100}
             onChange={(e) => setCouponForm({ ...couponForm, maxDiscount: e.target.value })}
           />
@@ -259,6 +439,223 @@ export function CouponsTab({
           </Box>
         </Box>
 
+        {/* Item-Wise Picker: Select from Item List OR Search by SKU */}
+        {isItemWise && (
+          <Paper
+            variant="outlined"
+            sx={{ mt: 1.75, p: 1.75, borderRadius: 2, bgcolor: '#FFFBEB', borderColor: '#FCD34D' }}
+          >
+            <Stack
+              direction={{ xs: 'column', sm: 'row' }}
+              justifyContent="space-between"
+              alignItems={{ xs: 'flex-start', sm: 'center' }}
+              gap={1}
+              sx={{ mb: 1.25 }}
+            >
+              <Box>
+                <Typography variant="subtitle2" fontWeight={800}>
+                  Menu Item List &amp; SKU Wise Discount Setup
+                </Typography>
+                <Typography variant="caption" color="text.secondary">
+                  SKU code ya item name search karein, list me se item ke saamne Flat (₹) / % discount daalkar Add karein.
+                </Typography>
+              </Box>
+              <FormControlLabel
+                control={
+                  <Switch
+                    size="small"
+                    checked={Boolean(applyPerUnit)}
+                    onChange={(e) =>
+                      setCouponForm({ ...couponForm, applyPerUnit: e.target.checked })
+                    }
+                  />
+                }
+                label={
+                  <Typography variant="caption" fontWeight={700}>
+                    Har Qty par Flat off (2 qty = 2× off)
+                  </Typography>
+                }
+              />
+            </Stack>
+
+            <TextField
+              fullWidth
+              size="small"
+              sx={{ mb: 1.25, bgcolor: '#fff' }}
+              placeholder="Search by SKU (e.g. CHAI01) or Item Name (e.g. Adrak Chai)..."
+              value={itemSearch}
+              onChange={(e) => setItemSearch(e.target.value)}
+              InputProps={{
+                startAdornment: (
+                  <InputAdornment position="start">
+                    <Search fontSize="small" />
+                  </InputAdornment>
+                ),
+              }}
+            />
+
+            <TableContainer
+              component={Paper}
+              variant="outlined"
+              sx={{ maxHeight: 270, bgcolor: '#fff' }}
+            >
+              <Table size="small" stickyHeader>
+                <TableHead>
+                  <TableRow>
+                    <TableCell>SKU</TableCell>
+                    <TableCell>Item Name</TableCell>
+                    <TableCell>Price</TableCell>
+                    <TableCell>Discount Type</TableCell>
+                    <TableCell>Value</TableCell>
+                    <TableCell align="right">Action</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {filteredMenuProducts.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={6} align="center" sx={{ py: 2.5 }}>
+                        <Typography variant="body2" color="text.secondary">
+                          {menuProducts.length === 0
+                            ? 'Menu items load ho rahe hain ya empty hain.'
+                            : `"${itemSearch}" se koi menu item / SKU match nahi hua.`}
+                        </Typography>
+                        {itemSearch.trim() && (
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            sx={{ mt: 1 }}
+                            onClick={() => {
+                              const customSku = itemSearch.trim().toUpperCase();
+                              const key = `CUSTOM_${customSku}`;
+                              const draft = rowDrafts[key] || {
+                                discountType: 'FLAT',
+                                discountValue: '10',
+                              };
+                              upsertItemRule(
+                                { _id: '', sku: customSku, name: customSku, price: 0 },
+                                draft
+                              );
+                            }}
+                          >
+                            + Add Custom SKU "{itemSearch.trim().toUpperCase()}" (₹10 Flat)
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    filteredMenuProducts.map((prod) => {
+                      const pid = String(prod._id || prod.id || '');
+                      const pSku = String(prod.sku || '').trim().toUpperCase();
+                      const key = pid || pSku || prod.name;
+                      const existingRule = itemRules.find(
+                        (r) =>
+                          (pid && r.productId && String(r.productId) === pid) ||
+                          (pSku && r.sku && String(r.sku).toUpperCase() === pSku)
+                      );
+                      const draft = getDraftForProduct(prod, existingRule);
+                      const exactSkuMatch =
+                        itemSearch.trim() &&
+                        pSku &&
+                        pSku === itemSearch.trim().toUpperCase();
+
+                      return (
+                        <TableRow
+                          key={key}
+                          hover
+                          sx={{
+                            bgcolor: existingRule
+                              ? '#F0FDF4'
+                              : exactSkuMatch
+                              ? '#FEF3C7'
+                              : 'inherit',
+                          }}
+                        >
+                          <TableCell>
+                            <Chip
+                              size="small"
+                              label={pSku || 'NO-SKU'}
+                              color={exactSkuMatch ? 'warning' : 'default'}
+                              variant="outlined"
+                              sx={{ fontWeight: 700, fontSize: '0.7rem' }}
+                            />
+                          </TableCell>
+                          <TableCell>
+                            <Typography variant="body2" fontWeight={700}>
+                              {prod.name}
+                            </Typography>
+                            <Typography variant="caption" color="text.secondary">
+                              {prod.category || 'Menu'}
+                            </Typography>
+                          </TableCell>
+                          <TableCell sx={{ fontWeight: 700 }}>₹{prod.price || 0}</TableCell>
+                          <TableCell>
+                            <Select
+                              size="small"
+                              value={draft.discountType}
+                              onChange={(e) =>
+                                setDraftForKey(key, { discountType: e.target.value })
+                              }
+                              sx={{ minWidth: 115, height: 32, fontSize: '0.8rem' }}
+                            >
+                              <MenuItem value="FLAT">Flat (₹)</MenuItem>
+                              <MenuItem value="PERCENTAGE">Percent (%)</MenuItem>
+                            </Select>
+                          </TableCell>
+                          <TableCell>
+                            <TextField
+                              size="small"
+                              type="number"
+                              inputProps={{ min: 1 }}
+                              placeholder={draft.discountType === 'PERCENTAGE' ? '%' : '₹'}
+                              value={draft.discountValue}
+                              onChange={(e) =>
+                                setDraftForKey(key, { discountValue: e.target.value })
+                              }
+                              sx={{ width: 90 }}
+                            />
+                          </TableCell>
+                          <TableCell align="right">
+                            <Button
+                              type="button"
+                              size="small"
+                              variant={existingRule ? 'outlined' : 'contained'}
+                              color={existingRule ? 'success' : 'warning'}
+                              startIcon={existingRule ? <CheckCircle /> : <Add />}
+                              onClick={() => upsertItemRule(prod, draft)}
+                              sx={{ fontWeight: 700, whiteSpace: 'nowrap' }}
+                            >
+                              {existingRule ? 'Update' : 'Add'}
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })
+                  )}
+                </TableBody>
+              </Table>
+            </TableContainer>
+
+            {itemRules.length > 0 && (
+              <Box sx={{ mt: 1.5 }}>
+                <Typography variant="caption" fontWeight={800} display="block" sx={{ mb: 0.75 }}>
+                  Is Coupon me Selected Items ({itemRules.length}):
+                </Typography>
+                <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                  {itemRules.map((rule, idx) => (
+                    <Chip
+                      key={rule.productId || rule.sku || idx}
+                      label={formatRuleBadge(rule)}
+                      onDelete={() => handleRemoveItemRule(rule)}
+                      color="warning"
+                      sx={{ fontWeight: 700 }}
+                    />
+                  ))}
+                </Stack>
+              </Box>
+            )}
+          </Paper>
+        )}
+
         <TextField
           fullWidth
           multiline
@@ -266,7 +663,7 @@ export function CouponsTab({
           size="small"
           sx={{ mt: 1.5 }}
           label="Terms & Conditions (Customer ko checkout par dikhega)"
-          placeholder="e.g. Valid once per user mobile number. Minimum order ₹199. Not valid with other offers."
+          placeholder="e.g. TEA20: Adrak Chai par ₹10 off, Bun Maska par ₹15 off. Valid once per user."
           value={termsText}
           onChange={(e) => setCouponForm({ ...couponForm, termsAndConditions: e.target.value })}
         />
@@ -298,7 +695,7 @@ export function CouponsTab({
           </Typography>
           <TextField
             size="small"
-            placeholder="Search coupon code or T&C..."
+            placeholder="Search coupon code, SKU, item or T&C..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             sx={{ minWidth: { sm: 260 } }}
@@ -310,7 +707,7 @@ export function CouponsTab({
             <TableHead>
               <TableRow>
                 <TableCell>Code</TableCell>
-                <TableCell>Discount</TableCell>
+                <TableCell>Discount / Item Rules</TableCell>
                 <TableCell>Rules &amp; Limits</TableCell>
                 <TableCell>Terms &amp; Conditions</TableCell>
                 <TableCell>Usage &amp; Expiry</TableCell>
@@ -331,6 +728,7 @@ export function CouponsTab({
                 filteredCoupons.map((cp) => {
                   const isOneTime = cp.oneTimePerUser !== false;
                   const isExpired = cp.expiryDate && new Date(cp.expiryDate) < new Date();
+                  const cpRules = Array.isArray(cp.itemRules) ? cp.itemRules : [];
                   return (
                     <TableRow key={cp._id} hover>
                       <TableCell>
@@ -352,14 +750,52 @@ export function CouponsTab({
                         </Stack>
                       </TableCell>
                       <TableCell>
-                        <Typography variant="body2" fontWeight={700}>
-                          {cp.discountType === 'PERCENTAGE'
-                            ? `${cp.discountValue}% OFF`
-                            : cp.discountType === 'FLAT'
-                            ? `₹${cp.discountValue} OFF`
-                            : `${cp.discountType} (${cp.discountValue})`}
-                        </Typography>
-                        <Typography variant="caption" color="text.secondary">
+                        {cp.discountType === 'ITEM_WISE' ? (
+                          <Box>
+                            <Chip
+                              size="small"
+                              color="warning"
+                              label={`Item-Wise (${cpRules.length} items)`}
+                              sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700, mb: 0.5 }}
+                            />
+                            <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
+                              {cpRules.slice(0, 3).map((r, idx) => (
+                                <Typography
+                                  key={r.productId || r.sku || idx}
+                                  variant="caption"
+                                  display="block"
+                                  sx={{
+                                    bgcolor: '#FEF3C7',
+                                    px: 0.6,
+                                    borderRadius: 0.75,
+                                    fontWeight: 700,
+                                  }}
+                                >
+                                  {formatRuleBadge(r)}
+                                </Typography>
+                              ))}
+                              {cpRules.length > 3 && (
+                                <Typography
+                                  variant="caption"
+                                  color="primary"
+                                  sx={{ cursor: 'pointer', fontWeight: 700 }}
+                                  onClick={() => setTncModalCoupon(cp)}
+                                >
+                                  +{cpRules.length - 3} more
+                                </Typography>
+                              )}
+                            </Stack>
+                          </Box>
+                        ) : (
+                          <Typography variant="body2" fontWeight={700}>
+                            {cp.discountType === 'PERCENTAGE'
+                              ? `${cp.discountValue}% OFF`
+                              : cp.discountType === 'FLAT'
+                              ? `₹${cp.discountValue} OFF`
+                              : `${cp.discountType} (${cp.discountValue})`}
+                          </Typography>
+                        )}
+                        <Typography variant="caption" color="text.secondary" display="block">
                           Min ₹{cp.minOrderValue || 0} • Max ₹{cp.maxDiscount || '—'}
                         </Typography>
                       </TableCell>
@@ -377,6 +813,14 @@ export function CouponsTab({
                               size="small"
                               label="First Order"
                               color="secondary"
+                              variant="outlined"
+                              sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
+                            />
+                          )}
+                          {cp.discountType === 'ITEM_WISE' && (
+                            <Chip
+                              size="small"
+                              label={cp.applyPerUnit !== false ? 'Per Qty' : 'Flat Per Line'}
                               variant="outlined"
                               sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
                             />
@@ -458,7 +902,7 @@ export function CouponsTab({
         </TableContainer>
       </Paper>
 
-      {/* Terms & Conditions Modal */}
+      {/* Terms & Conditions + Item Rules Modal */}
       <Dialog
         open={Boolean(tncModalCoupon)}
         onClose={() => setTncModalCoupon(null)}
@@ -466,7 +910,7 @@ export function CouponsTab({
         fullWidth
       >
         <DialogTitle sx={{ fontWeight: 800 }}>
-          Coupon T&amp;C — {tncModalCoupon?.code}
+          Coupon Details — {tncModalCoupon?.code}
         </DialogTitle>
         <DialogContent dividers>
           {tncModalCoupon && (
@@ -476,6 +920,29 @@ export function CouponsTab({
                   ? 'Single-Use Rule: Ek user (mobile number) is coupon ko sirf 1 baar use kar sakta hai.'
                   : 'Multi-Use Rule: User is coupon ko multiple times use kar sakta hai.'}
               </Alert>
+
+              {tncModalCoupon.discountType === 'ITEM_WISE' &&
+                Array.isArray(tncModalCoupon.itemRules) &&
+                tncModalCoupon.itemRules.length > 0 && (
+                  <>
+                    <Typography variant="subtitle2" fontWeight={800}>
+                      Item / SKU-Wise Custom Discounts:
+                    </Typography>
+                    <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
+                      {tncModalCoupon.itemRules.map((r, idx) => (
+                        <Chip
+                          key={r.productId || r.sku || idx}
+                          size="small"
+                          color="warning"
+                          label={formatRuleBadge(r)}
+                          sx={{ fontWeight: 700 }}
+                        />
+                      ))}
+                    </Stack>
+                    <Divider />
+                  </>
+                )}
+
               <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>
                 {tncModalCoupon.termsAndConditions || 'No custom terms specified.'}
               </Typography>
