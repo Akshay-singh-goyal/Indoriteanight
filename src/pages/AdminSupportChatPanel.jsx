@@ -6,9 +6,7 @@ import {
   TextField,
   Button,
   Stack,
-  Chip,
   Avatar,
-  Divider,
   Select,
   MenuItem,
   FormControl,
@@ -16,6 +14,7 @@ import {
   Alert,
   CircularProgress,
   IconButton,
+  Tooltip,
 } from '@mui/material';
 import {
   Search,
@@ -26,46 +25,53 @@ import {
   MessageSquare,
   Phone,
   Package,
-  Coffee,
+  Headphones,
   ArrowLeft,
+  Copy,
+  Check,
+  RotateCcw,
 } from 'lucide-react';
 import * as apiService from '../services/api';
 
 const THEME = {
-  cream: '#FDF8F2',
-  white: '#FFFDF9',
-  warm: '#FBF2E6',
-  border: '#E6D5C1',
-  terracotta: '#9A3412',
-  terracottaDark: '#7C2D12',
-  amber: '#D97706',
-  espresso: '#29150A',
-  muted: '#78553E',
-  adminBubble: '#9A3412',
-  userBubble: '#FFFDF9',
+  canvas: '#F7F7F5',
+  surface: '#FFFFFF',
+  surfaceSubtle: '#FAFAF8',
+  surfaceActive: '#F2F1EC',
+  ink: '#18181B',
+  inkMuted: '#52525B',
+  inkSubtle: '#71717A',
+  border: '#E4E4E0',
+  borderStrong: '#D4D4CE',
+  accent: '#9A3412',
+  accentHover: '#7C2D12',
+  accentSoft: '#FFF7ED',
+  accentText: '#FED7AA',
+  success: '#15803D',
+  successSoft: '#F0FDF4',
 };
 
 const STATUS_OPTIONS = ['All', 'Open', 'Assigned', 'Resolved', 'Closed'];
 
 const QUICK_ADMIN_REPLIES = [
-  'Namaste! Aapka order kulhad kitchen mein fresh prepare ho raha hai.',
-  'Aapki UPI payment verify ho gayi hai, delivery partner jaldi nikalega.',
-  'Kripya apna exact landmark ya order ID share karein.',
+  'Namaste! Aapka order kitchen mein fresh prepare ho raha hai.',
+  'Aapki UPI payment verify ho gayi hai, rider jaldi nikalega.',
+  'Kripya apna exact landmark ya Order ID share karein.',
   'Aapka issue resolve kar diya gaya hai. Kuch aur madad chahiye?',
 ];
 
-function getStatusBadgeStyle(status) {
+function getStatusStyle(status) {
   switch (status) {
     case 'Open':
-      return { bgcolor: '#FEF3C7', color: '#92400E', border: '#F59E0B' };
+      return { color: '#B45309', bgcolor: '#FFFBEB' };
     case 'Assigned':
-      return { bgcolor: '#FFEDD5', color: '#9A3412', border: '#FB923C' };
+      return { color: '#9A3412', bgcolor: '#FFF7ED' };
     case 'Resolved':
-      return { bgcolor: '#DCFCE7', color: '#166534', border: '#4ADE80' };
+      return { color: '#15803D', bgcolor: '#F0FDF4' };
     case 'Closed':
-      return { bgcolor: '#F3F4F6', color: '#374151', border: '#D1D5DB' };
+      return { color: '#52525B', bgcolor: '#F4F4F5' };
     default:
-      return { bgcolor: THEME.warm, color: THEME.muted, border: THEME.border };
+      return { color: THEME.inkMuted, bgcolor: THEME.canvas };
   }
 }
 
@@ -136,22 +142,29 @@ export default function AdminSupportChatPanel({
   const [loadingTickets, setLoadingTickets] = useState(false);
   const [sendingReply, setSendingReply] = useState(false);
   const [updatingMeta, setUpdatingMeta] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
   const messagesEndRef = useRef(null);
   const selectedTicketIdRef = useRef(selectedTicketId);
+  const copyTimerRef = useRef(null);
 
   useEffect(() => {
     selectedTicketIdRef.current = selectedTicketId;
   }, [selectedTicketId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const selectedTicket = useMemo(
     () => tickets.find((t) => t.ticketId === selectedTicketId) || null,
     [tickets, selectedTicketId]
   );
 
-  // Sync agent inputs whenever selectedTicket changes
   useEffect(() => {
     if (!selectedTicket) {
       setAgentNameInput('');
@@ -161,7 +174,11 @@ export default function AdminSupportChatPanel({
     const agName = selectedTicket.assignedAgent?.name;
     setAgentNameInput(agName && agName !== 'Unassigned' ? agName : '');
     setSelectedAgentId(selectedTicket.assignedAgent?.agentId || '');
-  }, [selectedTicket?.ticketId, selectedTicket?.assignedAgent?.name, selectedTicket?.assignedAgent?.agentId]);
+  }, [
+    selectedTicket?.ticketId,
+    selectedTicket?.assignedAgent?.name,
+    selectedTicket?.assignedAgent?.agentId,
+  ]);
 
   const fetchTickets = useCallback(
     async (opts = {}) => {
@@ -311,7 +328,6 @@ export default function AdminSupportChatPanel({
               messages: appendUniqueMessage(existing.messages, payload.message),
             };
           } else {
-            // New ticket we didn't have in list yet -> fetch fresh
             fetchTickets({ silent: true });
             return prev;
           }
@@ -362,11 +378,10 @@ export default function AdminSupportChatPanel({
     return () => cancelAnimationFrame(rafId);
   }, [selectedTicket?.messages?.length, selectedTicketId, mobileShowChat]);
 
-  const sendAdminReply = async (e) => {
-    e.preventDefault();
-    if (!selectedTicket?.ticketId || !replyText.trim() || sendingReply || !http) return;
+  const sendReplyMessage = async (textVal) => {
+    const textToSend = String(textVal || '').trim();
+    if (!selectedTicket?.ticketId || !textToSend || sendingReply || !http) return;
 
-    const textToSend = replyText.trim();
     setError('');
     setNotice('');
     setSendingReply(true);
@@ -410,6 +425,11 @@ export default function AdminSupportChatPanel({
     }
   };
 
+  const sendAdminReply = (e) => {
+    e.preventDefault();
+    sendReplyMessage(replyText);
+  };
+
   const handleAssignAgent = async () => {
     if (!selectedTicket?.ticketId || !http) return;
     const matchedAgent = agents.find((a) => String(a._id || a.id) === String(selectedAgentId));
@@ -437,7 +457,7 @@ export default function AdminSupportChatPanel({
       if (updated) {
         setTickets((prev) => prev.map((t) => (t.ticketId === updated.ticketId ? updated : t)));
       }
-      setNotice(`Agent "${finalName}" assigned.`);
+      setNotice(`Assigned to ${finalName}.`);
     } catch (err) {
       setError(err?.response?.data?.message || err?.message || 'Agent assign nahi ho paya.');
     } finally {
@@ -463,11 +483,23 @@ export default function AdminSupportChatPanel({
       if (updated) {
         setTickets((prev) => prev.map((t) => (t.ticketId === updated.ticketId ? updated : t)));
       }
-      setNotice(`Status updated to ${newStatus}.`);
+      setNotice(`Ticket marked ${newStatus}.`);
     } catch (err) {
       setError(err?.response?.data?.message || err?.message || 'Status update nahi ho paya.');
     } finally {
       setUpdatingMeta(false);
+    }
+  };
+
+  const handleCopyTicketId = async (ticketId) => {
+    if (!ticketId) return;
+    try {
+      await navigator.clipboard?.writeText(ticketId);
+      setCopiedId(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(false), 1800);
+    } catch {
+      // ignore clipboard error
     }
   };
 
@@ -485,40 +517,43 @@ export default function AdminSupportChatPanel({
 
   const fieldSx = {
     '& .MuiOutlinedInput-root': {
-      bgcolor: THEME.white,
-      borderRadius: 2.25,
-      fontSize: { xs: '16px', sm: '0.84rem' }, // Prevents iOS Safari auto-zoom
+      bgcolor: THEME.surface,
+      borderRadius: 1.75,
+      fontSize: { xs: '16px', sm: '0.82rem' },
+      color: THEME.ink,
       '& fieldset': { borderColor: THEME.border },
-      '&:hover fieldset': { borderColor: THEME.amber },
-      '&.Mui-focused fieldset': { borderColor: THEME.terracotta },
+      '&:hover fieldset': { borderColor: THEME.borderStrong },
+      '&.Mui-focused fieldset': { borderColor: THEME.accent, borderWidth: '1.5px' },
     },
     '& .MuiInputLabel-root': {
-      fontSize: { xs: '0.86rem', sm: '0.82rem' },
-      color: THEME.muted,
-      '&.Mui-focused': { color: THEME.terracotta },
+      fontSize: { xs: '0.84rem', sm: '0.78rem' },
+      color: THEME.inkSubtle,
+      '&.Mui-focused': { color: THEME.accent },
     },
   };
+
+  const isSelectedClosed = selectedTicket?.status === 'Closed';
 
   return (
     <Paper
       elevation={0}
       sx={{
-        bgcolor: THEME.cream,
-        borderRadius: { xs: 2.5, sm: 3.5 },
+        bgcolor: THEME.surface,
+        borderRadius: 2.5,
         border: `1px solid ${THEME.border}`,
         overflow: 'hidden',
         width: '100%',
         maxWidth: '100%',
+        boxShadow: '0 4px 20px -4px rgba(24, 24, 27, 0.06)',
       }}
     >
-      {/* Top Bar */}
+      {/* Crisp Workspace Header */}
       <Box
         sx={{
-          px: { xs: 1.75, sm: 2.75 },
-          py: { xs: 1.4, sm: 1.75 },
-          bgcolor: THEME.espresso,
-          color: THEME.white,
-          borderBottom: `2px solid ${THEME.amber}`,
+          px: { xs: 2, sm: 2.5 },
+          py: 1.5,
+          bgcolor: THEME.ink,
+          color: THEME.surface,
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
@@ -531,39 +566,54 @@ export default function AdminSupportChatPanel({
             sx={{
               width: 36,
               height: 36,
-              borderRadius: 2,
-              bgcolor: THEME.terracotta,
-              color: THEME.white,
+              borderRadius: 1.75,
+              bgcolor: 'rgba(255, 255, 255, 0.08)',
+              border: '1px solid rgba(255, 255, 255, 0.12)',
+              color: THEME.accentText,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
             }}
           >
-            <Coffee size={18} />
+            <Headphones size={18} />
           </Box>
           <Box sx={{ minWidth: 0 }}>
-            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-              <Typography variant="subtitle1" fontWeight={700} noWrap>
-                Support Inbox
-              </Typography>
-              <Chip
-                size="small"
-                label={`${totalUnread} unread`}
+            <Stack direction="row" spacing={1} alignItems="center">
+              <Typography
+                variant="subtitle1"
                 sx={{
-                  height: 20,
-                  fontSize: '0.68rem',
                   fontWeight: 700,
-                  bgcolor: totalUnread > 0 ? THEME.amber : 'rgba(255,253,249,0.14)',
-                  color: totalUnread > 0 ? THEME.espresso : THEME.white,
+                  fontSize: '0.95rem',
+                  letterSpacing: '-0.01em',
+                  color: THEME.surface,
                 }}
-              />
+                noWrap
+              >
+                Support Desk
+              </Typography>
+              <Typography
+                variant="caption"
+                sx={{
+                  fontSize: '0.72rem',
+                  fontWeight: 600,
+                  fontVariantNumeric: 'tabular-nums',
+                  color: totalUnread > 0 ? THEME.accentText : 'rgba(255,255,255,0.65)',
+                }}
+              >
+                · {tickets.length} tickets
+                {totalUnread > 0 ? ` · ${totalUnread} unread` : ''}
+              </Typography>
             </Stack>
             <Typography
               variant="caption"
-              sx={{ color: '#E7D3BE', display: { xs: 'none', sm: 'block' } }}
+              sx={{
+                color: 'rgba(255, 255, 255, 0.65)',
+                display: { xs: 'none', sm: 'block' },
+                fontSize: '0.72rem',
+              }}
             >
-              Live customer messages, agent assignment &amp; order support
+              Customer messages, agent assignment &amp; order resolution
             </Typography>
           </Box>
         </Stack>
@@ -571,16 +621,24 @@ export default function AdminSupportChatPanel({
         <Button
           size="small"
           variant="outlined"
-          startIcon={<RefreshCw size={14} />}
+          startIcon={
+            loadingTickets ? <CircularProgress size={13} color="inherit" /> : <RefreshCw size={13} />
+          }
           onClick={() => fetchTickets()}
           disabled={loadingTickets}
           sx={{
-            borderColor: 'rgba(255,253,249,0.28)',
-            color: THEME.white,
-            fontWeight: 700,
+            borderColor: 'rgba(255, 255, 255, 0.22)',
+            color: THEME.surface,
+            fontWeight: 600,
+            fontSize: '0.78rem',
             textTransform: 'none',
-            borderRadius: 2,
-            '&:hover': { borderColor: THEME.amber, bgcolor: 'rgba(255,253,249,0.08)' },
+            whiteSpace: 'nowrap',
+            borderRadius: 1.5,
+            px: 1.5,
+            '&:hover': {
+              borderColor: 'rgba(255, 255, 255, 0.45)',
+              bgcolor: 'rgba(255, 255, 255, 0.08)',
+            },
           }}
         >
           Refresh
@@ -588,28 +646,35 @@ export default function AdminSupportChatPanel({
       </Box>
 
       {error && (
-        <Alert severity="error" onClose={() => setError('')} sx={{ borderRadius: 0, py: 0.6 }}>
+        <Alert
+          severity="error"
+          onClose={() => setError('')}
+          sx={{ borderRadius: 0, py: 0.5, borderBottom: `1px solid ${THEME.border}` }}
+        >
           {error}
         </Alert>
       )}
       {notice && (
-        <Alert severity="success" onClose={() => setNotice('')} sx={{ borderRadius: 0, py: 0.6 }}>
+        <Alert
+          severity="success"
+          onClose={() => setNotice('')}
+          sx={{ borderRadius: 0, py: 0.5, borderBottom: `1px solid ${THEME.border}` }}
+        >
           {notice}
         </Alert>
       )}
 
-      {/* Split Inbox & Chat Workspace (Master/Detail on Mobile, 2-Column on Desktop) */}
+      {/* Master / Detail Split Workspace */}
       <Box
         sx={{
           display: 'grid',
-          gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: '320px minmax(0, 1fr)' },
-          height: { xs: 'calc(100dvh - 210px)', md: 580 },
-          minHeight: { xs: 440, md: 540 },
-          maxHeight: { xs: 680, md: 640 },
+          gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: '330px minmax(0, 1fr)' },
+          height: { xs: 'calc(100dvh - 200px)', md: 'min(74dvh, 640px)' },
+          minHeight: { xs: 440, md: 520 },
           overflow: 'hidden',
         }}
       >
-        {/* Left Ticket List */}
+        {/* Left Sidebar: Search, Filters & Ticket Queue */}
         <Box
           sx={{
             display: { xs: mobileShowChat ? 'none' : 'flex', md: 'flex' },
@@ -617,10 +682,17 @@ export default function AdminSupportChatPanel({
             minWidth: 0,
             minHeight: 0,
             borderRight: { md: `1px solid ${THEME.border}` },
-            bgcolor: THEME.white,
+            bgcolor: THEME.surface,
           }}
         >
-          <Box sx={{ p: 1.5, borderBottom: `1px solid ${THEME.border}`, flexShrink: 0 }}>
+          <Box
+            sx={{
+              p: 1.5,
+              borderBottom: `1px solid ${THEME.border}`,
+              bgcolor: THEME.surfaceSubtle,
+              flexShrink: 0,
+            }}
+          >
             <TextField
               size="small"
               fullWidth
@@ -629,36 +701,57 @@ export default function AdminSupportChatPanel({
               onChange={(e) => setSearchQuery(e.target.value)}
               InputProps={{
                 startAdornment: (
-                  <Search size={15} color={THEME.muted} style={{ marginRight: 8 }} />
+                  <Search size={15} color={THEME.inkSubtle} style={{ marginRight: 8 }} />
                 ),
               }}
               sx={{ ...fieldSx, mb: 1.1 }}
             />
 
-            <Stack direction="row" spacing={0.6} flexWrap="wrap" useFlexGap>
+            {/* Segmented Filter Bar (No Pill Spam) */}
+            <Box
+              sx={{
+                display: 'flex',
+                gap: 0.5,
+                overflowX: 'auto',
+                pb: 0.25,
+                '&::-webkit-scrollbar': { height: 0 },
+              }}
+            >
               {STATUS_OPTIONS.map((st) => {
                 const active = statusFilter === st;
                 return (
-                  <Chip
+                  <Box
                     key={st}
-                    size="small"
-                    label={st}
-                    clickable
+                    component="button"
+                    type="button"
                     onClick={() => setStatusFilter(st)}
                     sx={{
-                      height: 24,
-                      fontSize: '0.7rem',
-                      fontWeight: 700,
-                      bgcolor: active ? THEME.terracotta : THEME.warm,
-                      color: active ? THEME.white : THEME.espresso,
-                      border: `1px solid ${active ? THEME.terracotta : THEME.border}`,
+                      px: 1.1,
+                      py: 0.5,
+                      borderRadius: 1.25,
+                      border: `1px solid ${active ? THEME.ink : THEME.border}`,
+                      bgcolor: active ? THEME.ink : THEME.surface,
+                      color: active ? THEME.surface : THEME.inkMuted,
+                      fontSize: '0.72rem',
+                      fontWeight: active ? 600 : 500,
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
+                      transition: 'all 140ms ease',
+                      '&:hover': {
+                        borderColor: active ? THEME.ink : THEME.borderStrong,
+                        color: active ? THEME.surface : THEME.ink,
+                      },
                     }}
-                  />
+                  >
+                    {st}
+                  </Box>
                 );
               })}
-            </Stack>
+            </Box>
           </Box>
 
+          {/* Ticket Queue List */}
           <Box
             sx={{
               flex: 1,
@@ -668,24 +761,54 @@ export default function AdminSupportChatPanel({
             }}
           >
             {loadingTickets && tickets.length === 0 ? (
-              <Box sx={{ py: 6, textAlign: 'center' }}>
-                <CircularProgress size={22} sx={{ color: THEME.terracotta }} />
+              <Box sx={{ py: 7, textAlign: 'center' }}>
+                <CircularProgress size={22} sx={{ color: THEME.accent }} />
+                <Typography
+                  variant="caption"
+                  display="block"
+                  sx={{ mt: 1, color: THEME.inkSubtle }}
+                >
+                  Loading tickets...
+                </Typography>
               </Box>
             ) : tickets.length === 0 ? (
-              <Box sx={{ py: 6, px: 2, textAlign: 'center' }}>
-                <MessageSquare size={26} color={THEME.muted} style={{ marginBottom: 6 }} />
-                <Typography variant="body2" fontWeight={700} sx={{ color: THEME.espresso }}>
+              <Box sx={{ py: 7, px: 3, textAlign: 'center' }}>
+                <MessageSquare size={26} color={THEME.inkSubtle} style={{ marginBottom: 8 }} />
+                <Typography variant="body2" fontWeight={600} sx={{ color: THEME.ink }}>
                   No tickets found
                 </Typography>
-                <Typography variant="caption" sx={{ color: THEME.muted }}>
-                  Try changing search or status filter.
+                <Typography
+                  variant="caption"
+                  sx={{ color: THEME.inkSubtle, display: 'block', mt: 0.4, mb: 1.5 }}
+                >
+                  Try clearing your search or switching status filters.
                 </Typography>
+                {(searchQuery || statusFilter !== 'All') && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setStatusFilter('All');
+                    }}
+                    sx={{
+                      textTransform: 'none',
+                      fontSize: '0.75rem',
+                      fontWeight: 600,
+                      color: THEME.ink,
+                      borderColor: THEME.borderStrong,
+                      borderRadius: 1.5,
+                    }}
+                  >
+                    Clear Filters
+                  </Button>
+                )}
               </Box>
             ) : (
               tickets.map((t) => {
                 const isSelected = t.ticketId === selectedTicketId;
                 const lastMsg = t.messages.length > 0 ? t.messages[t.messages.length - 1] : null;
-                const badge = getStatusBadgeStyle(t.status);
+                const stStyle = getStatusStyle(t.status || 'Open');
                 const unread = Number(t.unreadForAdmin || 0);
 
                 return (
@@ -694,20 +817,20 @@ export default function AdminSupportChatPanel({
                     onClick={() => handleSelectTicket(t)}
                     sx={{
                       px: 1.75,
-                      py: 1.4,
+                      py: 1.35,
                       cursor: 'pointer',
                       borderBottom: `1px solid ${THEME.border}`,
-                      bgcolor: isSelected ? THEME.warm : 'transparent',
-                      borderLeft: isSelected
-                        ? `3px solid ${THEME.terracotta}`
-                        : '3px solid transparent',
-                      '&:hover': { bgcolor: THEME.warm },
+                      bgcolor: isSelected ? THEME.surfaceActive : 'transparent',
+                      transition: 'background-color 140ms ease',
+                      '&:hover': {
+                        bgcolor: isSelected ? THEME.surfaceActive : THEME.surfaceSubtle,
+                      },
                     }}
                   >
                     <Stack
                       direction="row"
                       justifyContent="space-between"
-                      alignItems="center"
+                      alignItems="flex-start"
                       spacing={1}
                     >
                       <Stack direction="row" spacing={1.1} alignItems="center" sx={{ minWidth: 0 }}>
@@ -715,10 +838,10 @@ export default function AdminSupportChatPanel({
                           sx={{
                             width: 34,
                             height: 34,
-                            bgcolor: THEME.warm,
-                            color: THEME.terracotta,
+                            bgcolor: isSelected ? THEME.ink : THEME.canvas,
+                            color: isSelected ? THEME.surface : THEME.ink,
                             border: `1px solid ${THEME.border}`,
-                            fontSize: '0.82rem',
+                            fontSize: '0.8rem',
                             fontWeight: 700,
                             flexShrink: 0,
                           }}
@@ -729,22 +852,27 @@ export default function AdminSupportChatPanel({
                           <Stack direction="row" spacing={0.75} alignItems="center">
                             <Typography
                               variant="subtitle2"
-                              fontWeight={700}
+                              fontWeight={600}
                               noWrap
-                              sx={{ color: THEME.espresso }}
+                              sx={{ color: THEME.ink, fontSize: '0.85rem' }}
                             >
                               {t.customerName}
                             </Typography>
                             {unread > 0 && (
                               <Box
                                 sx={{
-                                  px: 0.7,
-                                  py: 0.1,
-                                  borderRadius: 99,
-                                  bgcolor: THEME.terracotta,
-                                  color: THEME.white,
-                                  fontSize: '0.64rem',
+                                  minWidth: 18,
+                                  height: 18,
+                                  px: 0.6,
+                                  borderRadius: 1,
+                                  bgcolor: THEME.accent,
+                                  color: THEME.surface,
+                                  fontSize: '0.66rem',
                                   fontWeight: 700,
+                                  fontVariantNumeric: 'tabular-nums',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
                                   flexShrink: 0,
                                 }}
                               >
@@ -755,26 +883,50 @@ export default function AdminSupportChatPanel({
                           <Typography
                             variant="caption"
                             noWrap
-                            sx={{ color: THEME.muted, display: 'block' }}
+                            sx={{
+                              color: THEME.inkSubtle,
+                              display: 'block',
+                              fontSize: '0.71rem',
+                              fontFamily:
+                                'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                            }}
                           >
-                            {t.ticketId} • {t.phone}
+                            {t.ticketId} · {t.phone}
                           </Typography>
                         </Box>
                       </Stack>
 
-                      <Chip
-                        size="small"
-                        label={t.status || 'Open'}
-                        sx={{
-                          height: 20,
-                          fontSize: '0.65rem',
-                          fontWeight: 700,
-                          bgcolor: badge.bgcolor,
-                          color: badge.color,
-                          border: `1px solid ${badge.border}`,
-                          flexShrink: 0,
-                        }}
-                      />
+                      <Box sx={{ textAlign: 'right', flexShrink: 0 }}>
+                        <Typography
+                          component="span"
+                          sx={{
+                            display: 'inline-block',
+                            px: 0.75,
+                            py: 0.2,
+                            borderRadius: 1,
+                            fontSize: '0.67rem',
+                            fontWeight: 600,
+                            color: stStyle.color,
+                            bgcolor: stStyle.bgcolor,
+                          }}
+                        >
+                          {t.status || 'Open'}
+                        </Typography>
+                        {lastMsg?.createdAt && (
+                          <Typography
+                            variant="caption"
+                            sx={{
+                              display: 'block',
+                              mt: 0.25,
+                              fontSize: '0.64rem',
+                              color: THEME.inkSubtle,
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {formatTime(lastMsg.createdAt)}
+                          </Typography>
+                        )}
+                      </Box>
                     </Stack>
 
                     {lastMsg && (
@@ -782,10 +934,11 @@ export default function AdminSupportChatPanel({
                         variant="caption"
                         noWrap
                         sx={{
-                          mt: 0.6,
+                          mt: 0.65,
                           display: 'block',
-                          color: unread > 0 ? THEME.espresso : THEME.muted,
-                          fontWeight: unread > 0 ? 700 : 400,
+                          fontSize: '0.75rem',
+                          color: unread > 0 ? THEME.ink : THEME.inkMuted,
+                          fontWeight: unread > 0 ? 600 : 400,
                         }}
                       >
                         {lastMsg.senderName}: {lastMsg.text}
@@ -798,14 +951,14 @@ export default function AdminSupportChatPanel({
           </Box>
         </Box>
 
-        {/* Right Conversation Pane */}
+        {/* Right Detail Pane: Active Conversation */}
         <Box
           sx={{
             display: { xs: mobileShowChat ? 'flex' : 'none', md: 'flex' },
             flexDirection: 'column',
             minWidth: 0,
             minHeight: 0,
-            bgcolor: THEME.cream,
+            bgcolor: THEME.canvas,
           }}
         >
           {!selectedTicket ? (
@@ -820,22 +973,38 @@ export default function AdminSupportChatPanel({
                 textAlign: 'center',
               }}
             >
-              <Typography variant="subtitle1" fontWeight={700} sx={{ color: THEME.espresso }}>
-                Select a support ticket
+              <Box
+                sx={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: 2,
+                  bgcolor: THEME.surface,
+                  border: `1px solid ${THEME.border}`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  mb: 1.5,
+                  color: THEME.inkSubtle,
+                }}
+              >
+                <MessageSquare size={20} />
+              </Box>
+              <Typography variant="subtitle1" fontWeight={600} sx={{ color: THEME.ink }}>
+                Select a conversation
               </Typography>
-              <Typography variant="body2" sx={{ color: THEME.muted, maxWidth: 340, mt: 0.5 }}>
-                Choose a customer conversation from the left to assign an agent, update status, or
-                reply live.
+              <Typography variant="body2" sx={{ color: THEME.inkSubtle, maxWidth: 340, mt: 0.5 }}>
+                Choose a ticket from the queue to inspect order context, assign an agent, or reply
+                in real time.
               </Typography>
             </Box>
           ) : (
             <>
-              {/* Customer & Controls Header */}
+              {/* Customer Context + Controls Toolbar */}
               <Box
                 sx={{
-                  px: { xs: 1.5, sm: 2 },
-                  py: 1.25,
-                  bgcolor: THEME.white,
+                  px: { xs: 1.5, sm: 2.25 },
+                  py: 1.35,
+                  bgcolor: THEME.surface,
                   borderBottom: `1px solid ${THEME.border}`,
                   display: 'flex',
                   flexDirection: { xs: 'column', lg: 'row' },
@@ -845,16 +1014,16 @@ export default function AdminSupportChatPanel({
                   flexShrink: 0,
                 }}
               >
-                <Stack direction="row" spacing={1} alignItems="flex-start" sx={{ minWidth: 0 }}>
+                <Stack direction="row" spacing={1.25} alignItems="flex-start" sx={{ minWidth: 0 }}>
                   <IconButton
                     size="small"
                     onClick={() => setMobileShowChat(false)}
                     aria-label="Back to tickets"
                     sx={{
                       display: { xs: 'inline-flex', md: 'none' },
-                      mt: 0.25,
-                      bgcolor: THEME.warm,
-                      color: THEME.terracotta,
+                      mt: 0.2,
+                      bgcolor: THEME.canvas,
+                      color: THEME.ink,
                       border: `1px solid ${THEME.border}`,
                     }}
                   >
@@ -867,56 +1036,102 @@ export default function AdminSupportChatPanel({
                         variant="subtitle1"
                         fontWeight={700}
                         noWrap
-                        sx={{ color: THEME.espresso }}
+                        sx={{ color: THEME.ink, fontSize: '0.96rem' }}
                       >
                         {selectedTicket.customerName}
                       </Typography>
-                      <Chip
-                        size="small"
-                        label={selectedTicket.ticketId}
-                        sx={{
-                          height: 21,
-                          fontSize: '0.68rem',
-                          fontWeight: 700,
-                          bgcolor: THEME.warm,
-                          color: THEME.terracotta,
-                        }}
-                      />
+
+                      <Tooltip title={copiedId ? 'Copied' : 'Copy Ticket ID'}>
+                        <Box
+                          component="button"
+                          type="button"
+                          onClick={() => handleCopyTicketId(selectedTicket.ticketId)}
+                          sx={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 0.45,
+                            px: 0.75,
+                            py: 0.2,
+                            borderRadius: 1,
+                            border: `1px solid ${THEME.border}`,
+                            bgcolor: THEME.surfaceSubtle,
+                            cursor: 'pointer',
+                            fontFamily:
+                              'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                            fontSize: '0.71rem',
+                            fontWeight: 600,
+                            color: THEME.inkMuted,
+                            '&:hover': { borderColor: THEME.borderStrong, color: THEME.ink },
+                          }}
+                        >
+                          <span>{selectedTicket.ticketId}</span>
+                          {copiedId ? (
+                            <Check size={11} color={THEME.success} />
+                          ) : (
+                            <Copy size={11} style={{ opacity: 0.6 }} />
+                          )}
+                        </Box>
+                      </Tooltip>
                     </Stack>
 
+                    {/* Unboxed Metadata Strip */}
                     <Stack
                       direction="row"
-                      spacing={1.25}
+                      spacing={1}
+                      alignItems="center"
                       flexWrap="wrap"
                       useFlexGap
-                      sx={{ mt: 0.35 }}
+                      sx={{ mt: 0.4, fontSize: '0.74rem', color: THEME.inkSubtle }}
                     >
-                      <Stack direction="row" spacing={0.4} alignItems="center">
-                        <Phone size={12} color={THEME.muted} />
-                        <Typography variant="caption" sx={{ color: THEME.muted }}>
-                          {selectedTicket.phone}
-                        </Typography>
-                      </Stack>
+                      <Box
+                        component="a"
+                        href={`tel:${selectedTicket.phone}`}
+                        sx={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 0.4,
+                          color: THEME.inkMuted,
+                          textDecoration: 'none',
+                          '&:hover': { color: THEME.accent, textDecoration: 'underline' },
+                        }}
+                      >
+                        <Phone size={12} />
+                        <span>{selectedTicket.phone}</span>
+                      </Box>
+
                       {selectedTicket.trackingId && (
-                        <Stack direction="row" spacing={0.4} alignItems="center">
-                          <Package size={12} color={THEME.terracotta} />
-                          <Typography
-                            variant="caption"
-                            fontWeight={700}
-                            sx={{ color: THEME.terracotta }}
-                          >
-                            {selectedTicket.trackingId}
-                          </Typography>
-                        </Stack>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <Stack direction="row" spacing={0.4} alignItems="center">
+                            <Package size={12} color={THEME.accent} />
+                            <Typography
+                              component="span"
+                              sx={{
+                                fontSize: '0.73rem',
+                                fontWeight: 600,
+                                color: THEME.accent,
+                                fontFamily:
+                                  'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                              }}
+                            >
+                              {selectedTicket.trackingId}
+                            </Typography>
+                          </Stack>
+                        </>
                       )}
-                      <Typography variant="caption" sx={{ color: THEME.muted }}>
-                        Assigned:{' '}
-                        <strong>{selectedTicket.assignedAgent?.name || 'Unassigned'}</strong>
+
+                      <span aria-hidden="true">·</span>
+                      <Typography component="span" sx={{ fontSize: '0.73rem', color: THEME.inkMuted }}>
+                        Agent:{' '}
+                        <strong style={{ color: THEME.ink }}>
+                          {selectedTicket.assignedAgent?.name || 'Unassigned'}
+                        </strong>
                       </Typography>
                     </Stack>
                   </Box>
                 </Stack>
 
+                {/* Status & Agent Actions */}
                 <Stack
                   direction="row"
                   spacing={0.85}
@@ -932,7 +1147,7 @@ export default function AdminSupportChatPanel({
                       value={selectedTicket.status || 'Open'}
                       disabled={updatingMeta}
                       onChange={(e) => handleStatusChange(e.target.value)}
-                      sx={{ fontWeight: 700 }}
+                      sx={{ fontWeight: 600 }}
                     >
                       {STATUS_OPTIONS.filter((s) => s !== 'All').map((st) => (
                         <MenuItem key={st} value={st}>
@@ -974,7 +1189,7 @@ export default function AdminSupportChatPanel({
                       placeholder="Agent name"
                       value={agentNameInput}
                       onChange={(e) => setAgentNameInput(e.target.value)}
-                      sx={{ width: 128, ...fieldSx }}
+                      sx={{ width: 126, ...fieldSx }}
                     />
                   )}
 
@@ -985,11 +1200,15 @@ export default function AdminSupportChatPanel({
                     onClick={handleAssignAgent}
                     disabled={updatingMeta}
                     sx={{
-                      borderColor: THEME.terracotta,
-                      color: THEME.terracotta,
-                      fontWeight: 700,
+                      borderColor: THEME.borderStrong,
+                      color: THEME.ink,
+                      bgcolor: THEME.surface,
+                      fontWeight: 600,
+                      fontSize: '0.78rem',
                       textTransform: 'none',
-                      borderRadius: 2,
+                      whiteSpace: 'nowrap',
+                      borderRadius: 1.5,
+                      '&:hover': { borderColor: THEME.ink, bgcolor: THEME.surfaceSubtle },
                     }}
                   >
                     Assign
@@ -1003,11 +1222,13 @@ export default function AdminSupportChatPanel({
                       onClick={() => handleStatusChange('Resolved')}
                       disabled={updatingMeta}
                       sx={{
-                        bgcolor: '#15803D',
-                        color: THEME.white,
-                        fontWeight: 700,
+                        bgcolor: THEME.success,
+                        color: THEME.surface,
+                        fontWeight: 600,
+                        fontSize: '0.78rem',
                         textTransform: 'none',
-                        borderRadius: 2,
+                        whiteSpace: 'nowrap',
+                        borderRadius: 1.5,
                         boxShadow: 'none',
                         '&:hover': { bgcolor: '#166534', boxShadow: 'none' },
                       }}
@@ -1018,168 +1239,259 @@ export default function AdminSupportChatPanel({
                 </Stack>
               </Box>
 
-              {/* Messages Thread */}
+              {/* Conversation Thread */}
               <Box
                 sx={{
                   flex: 1,
                   minHeight: 0,
                   overflowY: 'auto',
                   WebkitOverflowScrolling: 'touch',
-                  p: { xs: 1.5, sm: 2 },
+                  px: { xs: 1.5, sm: 2.25 },
+                  py: 2,
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: 1.15,
+                  gap: 1.25,
                 }}
               >
-                {selectedTicket.messages.map((m, idx) => {
-                  const key = m._id || m.id || `${idx}-${m.createdAt || ''}`;
-                  if (m.senderType === 'system') {
-                    return (
-                      <Typography
-                        key={key}
-                        variant="caption"
-                        sx={{
-                          textAlign: 'center',
-                          color: THEME.muted,
-                          py: 0.4,
-                          fontSize: '0.7rem',
-                        }}
-                      >
-                        {m.text}
-                      </Typography>
-                    );
-                  }
-
-                  const isStaff = m.senderType === 'admin' || m.senderType === 'agent';
-
-                  return (
-                    <Box
-                      key={key}
-                      sx={{
-                        alignSelf: isStaff ? 'flex-end' : 'flex-start',
-                        maxWidth: { xs: '86%', sm: '78%' },
-                        px: 1.6,
-                        py: 1,
-                        borderRadius: isStaff ? '14px 14px 4px 14px' : '14px 14px 14px 4px',
-                        bgcolor: isStaff ? THEME.adminBubble : THEME.userBubble,
-                        color: isStaff ? THEME.white : THEME.espresso,
-                        border: isStaff ? 'none' : `1px solid ${THEME.border}`,
-                      }}
-                    >
-                      <Typography
-                        variant="caption"
-                        sx={{
-                          fontWeight: 700,
-                          fontSize: '0.68rem',
-                          color: isStaff ? '#FDE68A' : THEME.terracotta,
-                          display: 'block',
-                          mb: 0.2,
-                        }}
-                      >
-                        {m.senderName || (isStaff ? adminName : selectedTicket.customerName)}
-                      </Typography>
-                      <Typography
-                        variant="body2"
-                        sx={{
-                          fontSize: '0.84rem',
-                          lineHeight: 1.45,
-                          wordBreak: 'break-word',
-                          whiteSpace: 'pre-wrap',
-                        }}
-                      >
-                        {m.text}
-                      </Typography>
-                      {m.createdAt && (
+                {selectedTicket.messages.length === 0 ? (
+                  <Box sx={{ py: 6, textAlign: 'center' }}>
+                    <Typography variant="body2" fontWeight={600} sx={{ color: THEME.inkMuted }}>
+                      No messages in this ticket yet.
+                    </Typography>
+                  </Box>
+                ) : (
+                  selectedTicket.messages.map((m, idx) => {
+                    const key = m._id || m.id || `${idx}-${m.createdAt || ''}`;
+                    if (m.senderType === 'system') {
+                      return (
                         <Typography
+                          key={key}
                           variant="caption"
                           sx={{
-                            display: 'block',
-                            textAlign: 'right',
-                            fontSize: '0.62rem',
-                            color: isStaff ? 'rgba(255,253,249,0.75)' : THEME.muted,
-                            mt: 0.3,
+                            textAlign: 'center',
+                            color: THEME.inkSubtle,
+                            py: 0.4,
+                            fontSize: '0.71rem',
                           }}
                         >
-                          {formatTime(m.createdAt)}
+                          {m.text}
                         </Typography>
-                      )}
-                    </Box>
-                  );
-                })}
+                      );
+                    }
+
+                    const isStaff = m.senderType === 'admin' || m.senderType === 'agent';
+
+                    return (
+                      <Box
+                        key={key}
+                        sx={{
+                          alignSelf: isStaff ? 'flex-end' : 'flex-start',
+                          maxWidth: { xs: '86%', sm: '76%' },
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: isStaff ? 'flex-end' : 'flex-start',
+                        }}
+                      >
+                        <Stack
+                          direction="row"
+                          spacing={0.75}
+                          alignItems="center"
+                          sx={{ mb: 0.3, px: 0.35 }}
+                        >
+                          <Typography
+                            variant="caption"
+                            sx={{
+                              fontWeight: 600,
+                              fontSize: '0.68rem',
+                              color: THEME.inkMuted,
+                            }}
+                          >
+                            {m.senderName || (isStaff ? adminName : selectedTicket.customerName)}
+                          </Typography>
+                          {m.createdAt && (
+                            <Typography
+                              variant="caption"
+                              sx={{
+                                fontSize: '0.65rem',
+                                color: THEME.inkSubtle,
+                                fontVariantNumeric: 'tabular-nums',
+                              }}
+                            >
+                              {formatTime(m.createdAt)}
+                            </Typography>
+                          )}
+                        </Stack>
+
+                        <Box
+                          sx={{
+                            px: 1.55,
+                            py: 1,
+                            borderRadius: isStaff ? '14px 14px 4px 14px' : '14px 14px 14px 4px',
+                            bgcolor: isStaff ? THEME.accent : THEME.surface,
+                            color: isStaff ? THEME.surface : THEME.ink,
+                            border: isStaff ? 'none' : `1px solid ${THEME.border}`,
+                            boxShadow: isStaff
+                              ? '0 2px 6px rgba(154, 52, 18, 0.16)'
+                              : '0 1px 2px rgba(24, 24, 27, 0.04)',
+                          }}
+                        >
+                          <Typography
+                            variant="body2"
+                            sx={{
+                              fontSize: '0.84rem',
+                              lineHeight: 1.48,
+                              wordBreak: 'break-word',
+                              whiteSpace: 'pre-wrap',
+                            }}
+                          >
+                            {m.text}
+                          </Typography>
+                        </Box>
+                      </Box>
+                    );
+                  })
+                )}
                 <div ref={messagesEndRef} />
               </Box>
 
-              <Divider sx={{ borderColor: THEME.border, flexShrink: 0 }} />
-
-              {/* Quick Replies + Reply Form */}
-              <Box sx={{ bgcolor: THEME.white, p: { xs: 1.25, sm: 1.5 }, flexShrink: 0 }}>
-                <Stack
-                  direction="row"
-                  spacing={0.65}
-                  sx={{ overflowX: 'auto', pb: 1, maxWidth: '100%' }}
-                >
-                  {QUICK_ADMIN_REPLIES.map((qr) => (
-                    <Chip
-                      key={qr}
-                      size="small"
-                      label={qr}
-                      clickable
-                      onClick={() => setReplyText(qr)}
-                      sx={{
-                        flexShrink: 0,
-                        fontSize: '0.7rem',
-                        fontWeight: 600,
-                        bgcolor: THEME.warm,
-                        color: THEME.terracotta,
-                        border: `1px solid ${THEME.border}`,
-                        '&:hover': { bgcolor: '#F5E4CE' },
-                      }}
-                    />
-                  ))}
-                </Stack>
-
+              {/* Quick Replies + Composer */}
+              {isSelectedClosed ? (
                 <Box
-                  component="form"
-                  onSubmit={sendAdminReply}
-                  sx={{ display: 'flex', gap: 1, alignItems: 'center' }}
+                  sx={{
+                    px: 2,
+                    py: 1.4,
+                    bgcolor: THEME.surface,
+                    borderTop: `1px solid ${THEME.border}`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 1.5,
+                    flexShrink: 0,
+                  }}
                 >
-                  <TextField
-                    size="small"
-                    fullWidth
-                    placeholder={`Reply to ${selectedTicket.customerName}...`}
-                    value={replyText}
-                    onChange={(e) => setReplyText(e.target.value)}
-                    disabled={sendingReply}
-                    sx={fieldSx}
-                  />
+                  <Typography variant="caption" sx={{ color: THEME.inkMuted, fontWeight: 500 }}>
+                    This ticket is Closed. Reopen it to send another message.
+                  </Typography>
                   <Button
-                    type="submit"
-                    variant="contained"
-                    disabled={sendingReply || !replyText.trim()}
-                    endIcon={
-                      sendingReply ? (
-                        <CircularProgress size={15} color="inherit" />
-                      ) : (
-                        <Send size={14} />
-                      )
-                    }
+                    size="small"
+                    variant="outlined"
+                    startIcon={<RotateCcw size={13} />}
+                    onClick={() => handleStatusChange('Open')}
+                    disabled={updatingMeta}
                     sx={{
-                      px: { xs: 1.75, sm: 2.2 },
-                      py: 0.95,
-                      flexShrink: 0,
-                      borderRadius: 2.25,
-                      fontWeight: 700,
                       textTransform: 'none',
-                      bgcolor: THEME.terracotta,
-                      color: THEME.white,
-                      boxShadow: 'none',
-                      '&:hover': { bgcolor: THEME.terracottaDark, boxShadow: 'none' },
+                      fontWeight: 600,
+                      fontSize: '0.78rem',
+                      color: THEME.ink,
+                      borderColor: THEME.borderStrong,
+                      borderRadius: 1.5,
+                      whiteSpace: 'nowrap',
                     }}
                   >
-                    Send
+                    Reopen Ticket
                   </Button>
                 </Box>
-              </Box>
+              ) : (
+                <Box
+                  sx={{
+                    bgcolor: THEME.surface,
+                    borderTop: `1px solid ${THEME.border}`,
+                    p: { xs: 1.25, sm: 1.5 },
+                    flexShrink: 0,
+                  }}
+                >
+                  <Stack
+                    direction="row"
+                    spacing={0.65}
+                    sx={{ overflowX: 'auto', pb: 1, maxWidth: '100%' }}
+                  >
+                    {QUICK_ADMIN_REPLIES.map((qr) => (
+                      <Box
+                        key={qr}
+                        component="button"
+                        type="button"
+                        onClick={() => setReplyText(qr)}
+                        sx={{
+                          flexShrink: 0,
+                          px: 1.15,
+                          py: 0.5,
+                          borderRadius: 1.5,
+                          border: `1px solid ${THEME.border}`,
+                          bgcolor: THEME.surfaceSubtle,
+                          color: THEME.inkMuted,
+                          fontSize: '0.72rem',
+                          fontWeight: 500,
+                          whiteSpace: 'nowrap',
+                          cursor: 'pointer',
+                          transition: 'border-color 140ms ease, color 140ms ease',
+                          '&:hover': {
+                            borderColor: THEME.borderStrong,
+                            color: THEME.ink,
+                            bgcolor: THEME.canvas,
+                          },
+                        }}
+                      >
+                        {qr}
+                      </Box>
+                    ))}
+                  </Stack>
+
+                  <Box
+                    component="form"
+                    onSubmit={sendAdminReply}
+                    sx={{ display: 'flex', gap: 1, alignItems: 'flex-end' }}
+                  >
+                    <TextField
+                      size="small"
+                      fullWidth
+                      multiline
+                      maxRows={4}
+                      placeholder={`Reply to ${selectedTicket.customerName}...`}
+                      value={replyText}
+                      onChange={(e) => setReplyText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          if (replyText.trim() && !sendingReply) {
+                            sendReplyMessage(replyText);
+                          }
+                        }
+                      }}
+                      disabled={sendingReply}
+                      sx={fieldSx}
+                    />
+                    <Button
+                      type="submit"
+                      variant="contained"
+                      disabled={sendingReply || !replyText.trim()}
+                      endIcon={
+                        sendingReply ? (
+                          <CircularProgress size={15} color="inherit" />
+                        ) : (
+                          <Send size={14} />
+                        )
+                      }
+                      sx={{
+                        px: { xs: 1.75, sm: 2.25 },
+                        py: 0.95,
+                        height: 38,
+                        flexShrink: 0,
+                        borderRadius: 1.75,
+                        fontWeight: 600,
+                        fontSize: '0.82rem',
+                        textTransform: 'none',
+                        whiteSpace: 'nowrap',
+                        bgcolor: THEME.accent,
+                        color: THEME.surface,
+                        boxShadow: 'none',
+                        '&:hover': { bgcolor: THEME.accentHover, boxShadow: 'none' },
+                      }}
+                    >
+                      Send
+                    </Button>
+                  </Box>
+                </Box>
+              )}
             </>
           )}
         </Box>

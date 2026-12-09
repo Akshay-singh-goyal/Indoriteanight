@@ -52,8 +52,9 @@ import {
   Lock,
   LockOpen,
   EventAvailable,
+  Cancel,
 } from '@mui/icons-material';
-import { erpApi, socket, connectSocket } from '../services/api';
+import { erpApi, http, socket, connectSocket } from '../services/api';
 import BannerAndStoriesSection from '../components/BannerAndStoriesSection';
 import DirectUpiPaymentModal from '../components/DirectUpiPaymentModal';
 import StoreFooter from '../components/StoreFooter';
@@ -62,6 +63,12 @@ import CustomerOrderTrackerBox from '../components/CustomerOrderTrackerBox';
 
 const MIN_ORDER_SUBTOTAL = 120;
 const TIP_PRESETS = [0, 10, 20, 30, 50];
+const CANCEL_REASON_PRESETS = [
+  'Galti se order ho gaya',
+  'Delivery time zyada lag raha hai',
+  'Items ya address change karna hai',
+  'Abhi order nahi chahiye',
+];
 const CART_STORAGE_KEY = 'ck_customer_cart_v1';
 const CUSTOMER_PROFILE_STORAGE_KEY = 'ck_customer_profile_v1';
 const LAST_ORDER_STORAGE_KEY = 'ck_last_order_number_v1';
@@ -201,6 +208,13 @@ function isOrderWaitingForKitchenAcceptance(order) {
   if (!order) return false;
   const st = String(order.status || '').trim().toLowerCase();
   return st === 'new' || st === 'pending' || st === 'placed';
+}
+
+// Customer prep/dispatch shuru hone se pehle tak order cancel kar sakta hai
+function canCustomerCancelOrder(order) {
+  if (!order || !(order._id || order.orderNumber)) return false;
+  const st = String(order.status || '').trim().toLowerCase();
+  return ['new', 'pending', 'placed', 'accepted', 'confirmed'].includes(st);
 }
 
 function isOrderRejected(order) {
@@ -735,6 +749,11 @@ export default function CustomerStorefront() {
   const [placedOrder, setPlacedOrder] = useState(null);
   const [mergingIntoOrderId, setMergingIntoOrderId] = useState('');
 
+  // Customer Order Cancel modal state
+  const [cancelTargetOrder, setCancelTargetOrder] = useState(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancellingOrder, setCancellingOrder] = useState(false);
+
   const [trackOpen, setTrackOpen] = useState(false);
   const [trackInput, setTrackInput] = useState(() => {
     try {
@@ -1086,6 +1105,88 @@ export default function CustomerStorefront() {
     placedOrderRef.current = null;
     setPlacedOrder(null);
     setMergingIntoOrderId('');
+  };
+
+  const openCancelOrderDialog = (orderObj) => {
+    if (!orderObj) return;
+    if (!canCustomerCancelOrder(orderObj)) {
+      showToast(
+        'warning',
+        'Order ab kitchen me prepare ya dispatch ho raha hai — WhatsApp Support par contact karein.'
+      );
+      return;
+    }
+    setCancelTargetOrder(orderObj);
+    setCancelReason('Galti se order ho gaya');
+  };
+
+  const handleConfirmCancelOrder = async (e) => {
+    if (e) e.preventDefault();
+    if (!cancelTargetOrder || cancellingOrder) return;
+
+    const finalReason = String(cancelReason || '').trim() || 'Cancelled by customer';
+    const orderId = cancelTargetOrder._id || cancelTargetOrder.orderNumber;
+    const customerPhone = sanitizePhone10(
+      cancelTargetOrder.customerSnapshot?.phone ||
+        cancelTargetOrder.customer?.phone ||
+        customerForm.phone
+    );
+
+    const payload = {
+      reason: finalReason,
+      cancellationReason: finalReason,
+      phone: customerPhone,
+      orderNumber: cancelTargetOrder.orderNumber,
+      cancelledBy: 'Customer',
+    };
+
+    setCancellingOrder(true);
+    try {
+      let res = null;
+      if (typeof erpApi?.cancelOrder === 'function') {
+        res = await erpApi.cancelOrder(orderId, payload);
+      } else if (typeof erpApi?.cancelCustomerOrder === 'function') {
+        res = await erpApi.cancelCustomerOrder(orderId, payload);
+      } else {
+        try {
+          const r = await http.post(`/orders/${orderId}/cancel`, payload);
+          res = r?.data ?? r;
+        } catch (firstErr) {
+          const status = firstErr?.response?.status || firstErr?.status;
+          if (status === 404 || status === 405) {
+            const r2 = await http.post(`/storefront/orders/${orderId}/cancel`, payload);
+            res = r2?.data ?? r2;
+          } else {
+            throw firstErr;
+          }
+        }
+      }
+
+      const updatedOrd = res?.order ||
+        res?.data?.order || {
+          ...cancelTargetOrder,
+          status: 'Cancelled',
+          cancellationReason: finalReason,
+          cancelledBy: 'Customer',
+        };
+
+      applyOrderUpdate(updatedOrd);
+      if (mergingIntoOrderId && mergingIntoOrderId === cancelTargetOrder._id) {
+        setMergingIntoOrderId('');
+      }
+      setCancelTargetOrder(null);
+      setCancelReason('');
+      showToast('info', `Order #${updatedOrd.orderNumber || ''} cancel kar diya gaya hai.`);
+    } catch (err) {
+      showToast(
+        'error',
+        err?.response?.data?.message ||
+          err?.message ||
+          'Order cancel nahi ho paya. Kripya WhatsApp Support par contact karein.'
+      );
+    } finally {
+      setCancellingOrder(false);
+    }
   };
 
   const handleTrackedOrderLiveUpdate = (liveOrder) => {
@@ -2030,6 +2131,18 @@ export default function CustomerStorefront() {
                       UPI Details
                     </Button>
                   )}
+                {canCustomerCancelOrder(placedOrder) && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    color="error"
+                    startIcon={<Cancel />}
+                    onClick={() => openCancelOrderDialog(placedOrder)}
+                    sx={{ fontWeight: 700, borderRadius: 2 }}
+                  >
+                    Cancel Order
+                  </Button>
+                )}
                 <Button
                   size="small"
                   variant="outlined"
@@ -3010,12 +3123,29 @@ export default function CustomerStorefront() {
                 border: `1px solid ${CHAI_THEME.border}`,
               }}
             >
-              <Typography variant="subtitle1" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
-                Order #{trackedOrder.orderNumber} — {trackedOrder.status}
-              </Typography>
-              <Typography variant="body2" sx={{ mt: 0.5, color: CHAI_THEME.inkMuted }}>
-                Total: <strong>₹{trackedOrder.totalAmount}</strong> ({trackedOrder.paymentMethod})
-              </Typography>
+              <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
+                <Box>
+                  <Typography variant="subtitle1" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+                    Order #{trackedOrder.orderNumber} — {trackedOrder.status}
+                  </Typography>
+                  <Typography variant="body2" sx={{ mt: 0.25, color: CHAI_THEME.inkMuted }}>
+                    Total: <strong>₹{trackedOrder.totalAmount}</strong> ({trackedOrder.paymentMethod})
+                  </Typography>
+                </Box>
+
+                {canCustomerCancelOrder(trackedOrder) && (
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    color="error"
+                    startIcon={<Cancel />}
+                    onClick={() => openCancelOrderDialog(trackedOrder)}
+                    sx={{ fontWeight: 700, borderRadius: 2 }}
+                  >
+                    Cancel Order
+                  </Button>
+                )}
+              </Stack>
 
               <OrderLiveInfo order={trackedOrder} storeConfig={storeConfig} />
 
@@ -3041,6 +3171,91 @@ export default function CustomerStorefront() {
           </Button>
           <Button onClick={() => setTrackOpen(false)} sx={{ color: CHAI_THEME.inkMuted }}>
             Close
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Customer Cancel Order Confirmation Dialog */}
+      <Dialog
+        open={Boolean(cancelTargetOrder)}
+        onClose={() => !cancellingOrder && setCancelTargetOrder(null)}
+        maxWidth="xs"
+        fullWidth
+        PaperProps={{
+          component: 'form',
+          onSubmit: handleConfirmCancelOrder,
+          sx: { borderRadius: 3, bgcolor: CHAI_THEME.surface },
+        }}
+      >
+        <DialogTitle sx={{ fontWeight: 800, color: '#991B1B' }}>
+          Order #{cancelTargetOrder?.orderNumber} Cancel Karein?
+        </DialogTitle>
+        <DialogContent dividers sx={{ borderColor: CHAI_THEME.border }}>
+          <Stack spacing={1.5}>
+            <Typography variant="body2" sx={{ color: CHAI_THEME.inkMuted }}>
+              Kya aap sach me apna order (₹{cancelTargetOrder?.totalAmount || 0}) cancel karna chahte hain?
+            </Typography>
+
+            <Box>
+              <Typography variant="caption" fontWeight={700} sx={{ color: CHAI_THEME.ink }}>
+                Cancel karne ka reason chunein:
+              </Typography>
+              <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap sx={{ mt: 0.75 }}>
+                {CANCEL_REASON_PRESETS.map((preset) => (
+                  <Chip
+                    key={preset}
+                    size="small"
+                    clickable
+                    label={preset}
+                    onClick={() => setCancelReason(preset)}
+                    sx={{
+                      fontWeight: 600,
+                      bgcolor: cancelReason === preset ? '#FEE2E2' : CHAI_THEME.surfaceWarm,
+                      color: cancelReason === preset ? '#991B1B' : CHAI_THEME.ink,
+                      border: `1px solid ${
+                        cancelReason === preset ? '#EF4444' : CHAI_THEME.border
+                      }`,
+                    }}
+                  />
+                ))}
+              </Stack>
+            </Box>
+
+            <TextField
+              fullWidth
+              size="small"
+              multiline
+              rows={2}
+              label="Reason (Optional)"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+            />
+
+            {cancelTargetOrder?.paymentMethod === 'UPI' &&
+              ['Paid', 'Pending Verification'].includes(cancelTargetOrder?.paymentStatus) && (
+                <Alert severity="info" sx={{ borderRadius: 2, fontSize: '0.78rem' }}>
+                  Agar aapne UPI payment kar di hai, toh verification ke baad refund process kiya jayega.
+                </Alert>
+              )}
+          </Stack>
+        </DialogContent>
+        <DialogActions sx={{ p: 2 }}>
+          <Button
+            type="button"
+            disabled={cancellingOrder}
+            onClick={() => setCancelTargetOrder(null)}
+            sx={{ color: CHAI_THEME.inkMuted, fontWeight: 700 }}
+          >
+            Nahi, Order Rakhein
+          </Button>
+          <Button
+            type="submit"
+            variant="contained"
+            color="error"
+            disabled={cancellingOrder}
+            sx={{ fontWeight: 800, borderRadius: 2 }}
+          >
+            {cancellingOrder ? 'Cancelling...' : 'Haan, Cancel Karein'}
           </Button>
         </DialogActions>
       </Dialog>

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Box,
   Paper,
@@ -18,6 +18,7 @@ import {
   Button,
   Stack,
 } from '@mui/material';
+import { Schedule, AccessTime } from '@mui/icons-material';
 import {
   ORDER_SOURCES,
   ORDER_STATUSES,
@@ -30,6 +31,70 @@ import {
   getOrderAssignedRiderName,
   getLastRejectionLog,
 } from './adminConstants';
+
+function getOrderScheduleTimestamp(ord) {
+  const raw = ord?.scheduledFor || ord?.scheduledAt || ord?.deliverySlot || null;
+  if (!raw) return null;
+  const ts = new Date(raw).getTime();
+  return Number.isNaN(ts) ? null : ts;
+}
+
+function isOrderScheduled(ord) {
+  return Boolean(ord?.isScheduled || getOrderScheduleTimestamp(ord));
+}
+
+function formatScheduledSlot(ts) {
+  if (!ts) return 'Slot pending';
+  const d = new Date(ts);
+  const now = new Date();
+  const tomorrow = new Date(now.getTime() + 86400000);
+
+  const dayLabel =
+    d.toDateString() === now.toDateString()
+      ? 'Aaj'
+      : d.toDateString() === tomorrow.toDateString()
+      ? 'Kal'
+      : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+
+  const timeLabel = d.toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+
+  return `${dayLabel}, ${timeLabel}`;
+}
+
+function getScheduleUrgencyInfo(ts, nowMs, isTerminal) {
+  if (!ts || isTerminal) return null;
+  const diffMins = Math.round((ts - nowMs) / 60000);
+
+  if (diffMins < 0) {
+    const lateMins = Math.abs(diffMins);
+    const lateText =
+      lateMins >= 60
+        ? `${Math.floor(lateMins / 60)}h ${lateMins % 60}m late`
+        : `${lateMins}m late`;
+    return {
+      color: 'error',
+      label: `Time Nikal Gaya (${lateText})`,
+    };
+  }
+
+  if (diffMins <= 45) {
+    return {
+      color: 'warning',
+      label: diffMins <= 5 ? 'Abhi Ready Karein!' : `${diffMins}m me dena hai`,
+    };
+  }
+
+  const hrs = Math.floor(diffMins / 60);
+  const mins = diffMins % 60;
+  return {
+    color: 'info',
+    label: hrs > 0 ? `${hrs}h ${mins}m baad dena hai` : `${mins}m baad dena hai`,
+  };
+}
 
 export default function LiveOrdersTab({
   orderSourceFilter,
@@ -50,6 +115,32 @@ export default function LiveOrdersTab({
   openDeliveryAssignModal,
   handleRefundOrder,
 }) {
+  const [scheduledOnly, setScheduledOnly] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Har 30 sec me countdown refresh taaki "kitni der me dena hai" accurate rahe
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  const allScheduledOrders = useMemo(() => {
+    const base = filteredOrders.length > 0 ? filteredOrders : paginatedOrders;
+    return base
+      .filter(isOrderScheduled)
+      .sort((a, b) => (getOrderScheduleTimestamp(a) || 0) - (getOrderScheduleTimestamp(b) || 0));
+  }, [filteredOrders, paginatedOrders]);
+
+  const activeScheduledCount = useMemo(
+    () =>
+      allScheduledOrders.filter(
+        (o) => !['Delivered', 'Cancelled', 'Rejected', 'Refunded'].includes(o.status)
+      ).length,
+    [allScheduledOrders]
+  );
+
+  const displayedOrders = scheduledOnly ? allScheduledOrders : paginatedOrders;
+
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
       <Paper
@@ -63,7 +154,7 @@ export default function LiveOrdersTab({
           justifyContent: 'space-between',
         }}
       >
-        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5 }}>
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5, alignItems: 'center' }}>
           <FormControl size="small" sx={{ minWidth: 165 }}>
             <InputLabel>Source</InputLabel>
             <Select
@@ -101,6 +192,16 @@ export default function LiveOrdersTab({
               ))}
             </Select>
           </FormControl>
+
+          <Chip
+            clickable
+            icon={<Schedule fontSize="small" />}
+            label={`Scheduled Only (${activeScheduledCount})`}
+            color={scheduledOnly ? 'warning' : 'default'}
+            variant={scheduledOnly ? 'filled' : 'outlined'}
+            onClick={() => setScheduledOnly((prev) => !prev)}
+            sx={{ fontWeight: 700, height: 36 }}
+          />
         </Box>
 
         <TextField
@@ -119,7 +220,7 @@ export default function LiveOrdersTab({
         <Table size="small">
           <TableHead>
             <TableRow>
-              <TableCell>Order ID</TableCell>
+              <TableCell>Order ID &amp; Schedule</TableCell>
               <TableCell>Source</TableCell>
               <TableCell>Customer</TableCell>
               <TableCell>Items</TableCell>
@@ -129,14 +230,16 @@ export default function LiveOrdersTab({
             </TableRow>
           </TableHead>
           <TableBody>
-            {paginatedOrders.length === 0 ? (
+            {displayedOrders.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={7} align="center" sx={{ py: 5 }}>
-                  No orders match the active filter.
+                  {scheduledOnly
+                    ? 'Koi scheduled order nahi hai.'
+                    : 'No orders match the active filter.'}
                 </TableCell>
               </TableRow>
             ) : (
-              paginatedOrders.map((ord) => {
+              displayedOrders.map((ord) => {
                 const isCod = isOrderCod(ord);
                 const isPaymentVerified = isOrderPaymentVerified(ord);
                 const accepted = isOrderAcceptedOrBeyond(ord);
@@ -153,6 +256,13 @@ export default function LiveOrdersTab({
                   ord.status
                 );
                 const canAssignRider = isPaymentVerified && accepted && !isTerminal;
+
+                const isScheduled = isOrderScheduled(ord);
+                const scheduledTs = getOrderScheduleTimestamp(ord);
+                const scheduledLabel = formatScheduledSlot(scheduledTs);
+                const urgencyInfo = isScheduled
+                  ? getScheduleUrgencyInfo(scheduledTs, nowMs, isTerminal)
+                  : null;
 
                 const kitchenBadgeLabel = isNew
                   ? 'Kitchen: Waiting Accept'
@@ -171,8 +281,38 @@ export default function LiveOrdersTab({
                   : 'Rider: Not Assigned';
 
                 return (
-                  <TableRow key={ord._id} hover>
-                    <TableCell sx={{ fontWeight: 700 }}>{ord.orderNumber}</TableCell>
+                  <TableRow
+                    key={ord._id}
+                    hover
+                    sx={
+                      isScheduled && !isTerminal
+                        ? { bgcolor: 'rgba(245, 158, 11, 0.06)' }
+                        : undefined
+                    }
+                  >
+                    <TableCell sx={{ fontWeight: 700 }}>
+                      <Typography variant="body2" fontWeight={800}>
+                        {ord.orderNumber}
+                      </Typography>
+                      {isScheduled && (
+                        <Stack spacing={0.4} alignItems="flex-start" sx={{ mt: 0.5 }}>
+                          <Chip
+                            size="small"
+                            icon={<Schedule sx={{ fontSize: '14px !important' }} />}
+                            label="SCHEDULED"
+                            color="warning"
+                            sx={{ height: 20, fontSize: '0.66rem', fontWeight: 800 }}
+                          />
+                          <Typography
+                            variant="caption"
+                            sx={{ color: '#92400E', fontWeight: 700, display: 'block' }}
+                          >
+                            Kab dena hai: {scheduledLabel}
+                          </Typography>
+                        </Stack>
+                      )}
+                    </TableCell>
+
                     <TableCell>
                       <Chip size="small" label={ord.source} variant="outlined" />
                     </TableCell>
@@ -285,6 +425,31 @@ export default function LiveOrdersTab({
                               : 'warning'
                           }
                         />
+
+                        {isScheduled && (
+                          <Chip
+                            size="small"
+                            icon={<AccessTime sx={{ fontSize: '14px !important' }} />}
+                            label={
+                              urgencyInfo
+                                ? `${scheduledLabel} • ${urgencyInfo.label}`
+                                : `Scheduled: ${scheduledLabel}`
+                            }
+                            color={urgencyInfo?.color || 'warning'}
+                            variant={urgencyInfo?.color === 'error' ? 'filled' : 'outlined'}
+                            sx={{ height: 22, fontSize: '0.68rem', fontWeight: 800 }}
+                          />
+                        )}
+
+                        {isScheduled && isNew && (
+                          <Typography
+                            variant="caption"
+                            sx={{ color: '#B45309', fontWeight: 700, fontSize: '0.68rem' }}
+                          >
+                            Scheduled time se pehle Accept karein (nahi toh auto-cancel).
+                          </Typography>
+                        )}
+
                         {!['Cancelled', 'Rejected', 'Refunded'].includes(ord.status) && (
                           <>
                             <Chip
@@ -496,24 +661,26 @@ export default function LiveOrdersTab({
         </Table>
       </TableContainer>
 
-      <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <Typography variant="caption" color="text.secondary">
-          Showing {paginatedOrders.length} of {filteredOrders.length} orders (Page {orderPage} of{' '}
-          {totalOrderPages})
-        </Typography>
-        <Box sx={{ display: 'flex', gap: 1 }}>
-          <Button size="small" disabled={orderPage <= 1} onClick={() => setOrderPage((p) => p - 1)}>
-            Prev
-          </Button>
-          <Button
-            size="small"
-            disabled={orderPage >= totalOrderPages}
-            onClick={() => setOrderPage((p) => p + 1)}
-          >
-            Next
-          </Button>
+      {!scheduledOnly && (
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <Typography variant="caption" color="text.secondary">
+            Showing {paginatedOrders.length} of {filteredOrders.length} orders (Page {orderPage} of{' '}
+            {totalOrderPages})
+          </Typography>
+          <Box sx={{ display: 'flex', gap: 1 }}>
+            <Button size="small" disabled={orderPage <= 1} onClick={() => setOrderPage((p) => p - 1)}>
+              Prev
+            </Button>
+            <Button
+              size="small"
+              disabled={orderPage >= totalOrderPages}
+              onClick={() => setOrderPage((p) => p + 1)}
+            >
+              Next
+            </Button>
+          </Box>
         </Box>
-      </Box>
+      )}
     </Box>
   );
 }
