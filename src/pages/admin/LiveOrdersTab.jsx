@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Paper,
@@ -17,8 +17,15 @@ import {
   Typography,
   Button,
   Stack,
+  Alert,
 } from '@mui/material';
-import { Schedule, AccessTime } from '@mui/icons-material';
+import {
+  Schedule,
+  AccessTime,
+  NotificationsActive,
+  VolumeUp,
+  VolumeOff,
+} from '@mui/icons-material';
 import {
   ORDER_SOURCES,
   ORDER_STATUSES,
@@ -31,6 +38,8 @@ import {
   getOrderAssignedRiderName,
   getLastRejectionLog,
 } from './adminConstants';
+
+const PENDING_ACCEPT_STATUSES = ['new', 'pending', 'placed', 'scheduled'];
 
 function getOrderScheduleTimestamp(ord) {
   const raw = ord?.scheduledFor || ord?.scheduledAt || ord?.deliverySlot || null;
@@ -96,6 +105,35 @@ function getScheduleUrgencyInfo(ts, nowMs, isTerminal) {
   };
 }
 
+function playKitchenChime(audioCtx) {
+  if (!audioCtx || audioCtx.state !== 'running') return false;
+  const now = audioCtx.currentTime;
+  const notes = [
+    { freq: 880, start: 0.0, dur: 0.22 },
+    { freq: 1174.66, start: 0.16, dur: 0.28 },
+    { freq: 880, start: 0.44, dur: 0.22 },
+    { freq: 1318.51, start: 0.6, dur: 0.4 },
+  ];
+
+  notes.forEach(({ freq, start, dur }) => {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now + start);
+
+    gain.gain.setValueAtTime(0.001, now + start);
+    gain.gain.exponentialRampToValueAtTime(0.28, now + start + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
+
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now + start);
+    osc.stop(now + start + dur + 0.02);
+  });
+
+  return true;
+}
+
 export default function LiveOrdersTab({
   orderSourceFilter,
   setOrderSourceFilter,
@@ -117,6 +155,13 @@ export default function LiveOrdersTab({
 }) {
   const [scheduledOnly, setScheduledOnly] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+
+  const audioCtxRef = useRef(null);
+  const originalTitleRef = useRef(
+    typeof document !== 'undefined' ? document.title : 'Cloud Kitchen ERP'
+  );
 
   // Har 30 sec me countdown refresh taaki "kitni der me dena hai" accurate rahe
   useEffect(() => {
@@ -124,12 +169,123 @@ export default function LiveOrdersTab({
     return () => clearInterval(id);
   }, []);
 
+  const sourceOrders = filteredOrders.length > 0 ? filteredOrders : paginatedOrders;
+
+  const unacceptedOrders = useMemo(
+    () =>
+      sourceOrders.filter((ord) =>
+        PENDING_ACCEPT_STATUSES.includes(String(ord?.status || '').trim().toLowerCase())
+      ),
+    [sourceOrders]
+  );
+
+  const hasPendingAccept = unacceptedOrders.length > 0;
+  const hasPendingUpiVerify = useMemo(
+    () => unacceptedOrders.some((ord) => !isOrderCod(ord) && !isOrderPaymentVerified(ord)),
+    [unacceptedOrders]
+  );
+
+  const ensureAudioContextRunning = useCallback(async () => {
+    if (typeof window === 'undefined') return null;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      audioCtxRef.current = new AudioCtx();
+    }
+
+    const ctx = audioCtxRef.current;
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Browser autoplay blocked until user interacts
+      }
+    }
+
+    const running = ctx.state === 'running';
+    setAudioBlocked(!running);
+    return running ? ctx : null;
+  }, []);
+
+  const triggerAlarmBeep = useCallback(async () => {
+    try {
+      const ctx = await ensureAudioContextRunning();
+      if (ctx) {
+        playKitchenChime(ctx);
+      }
+    } catch {
+      // Ignore audio errors gracefully
+    }
+  }, [ensureAudioContextRunning]);
+
+  // Unlock browser AudioContext on first user interaction anywhere in dashboard
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const unlockOnGesture = () => {
+      ensureAudioContextRunning().then((ctx) => {
+        if (ctx && hasPendingAccept && soundEnabled) {
+          playKitchenChime(ctx);
+        }
+      });
+    };
+
+    window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+    window.addEventListener('keydown', unlockOnGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('keydown', unlockOnGesture);
+    };
+  }, [ensureAudioContextRunning, hasPendingAccept, soundEnabled]);
+
+  // Continuous ringing loop jab tak kam se kam 1 unaccepted order pending hai
+  useEffect(() => {
+    if (!hasPendingAccept || !soundEnabled) {
+      return undefined;
+    }
+
+    triggerAlarmBeep();
+    const ringInterval = setInterval(() => {
+      triggerAlarmBeep();
+    }, 3000);
+
+    return () => {
+      clearInterval(ringInterval);
+    };
+  }, [hasPendingAccept, soundEnabled, triggerAlarmBeep]);
+
+  // Browser tab title highlight jab tak admin accept na kare
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const baseTitle = originalTitleRef.current || 'Cloud Kitchen ERP';
+    if (hasPendingAccept) {
+      document.title = `(${unacceptedOrders.length}) NEW ORDER! • ${baseTitle}`;
+    } else {
+      document.title = baseTitle;
+    }
+    return () => {
+      document.title = baseTitle;
+    };
+  }, [hasPendingAccept, unacceptedOrders.length]);
+
+  // Clean up AudioContext on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+          audioCtxRef.current.close();
+        }
+      } catch {
+        // ignore close error
+      }
+    };
+  }, []);
+
   const allScheduledOrders = useMemo(() => {
-    const base = filteredOrders.length > 0 ? filteredOrders : paginatedOrders;
-    return base
+    return sourceOrders
       .filter(isOrderScheduled)
       .sort((a, b) => (getOrderScheduleTimestamp(a) || 0) - (getOrderScheduleTimestamp(b) || 0));
-  }, [filteredOrders, paginatedOrders]);
+  }, [sourceOrders]);
 
   const activeScheduledCount = useMemo(
     () =>
@@ -143,6 +299,63 @@ export default function LiveOrdersTab({
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+      {/* Live Persistent Order Alarm Banner */}
+      {hasPendingAccept && (
+        <Alert
+          severity={audioBlocked || !soundEnabled ? 'warning' : 'error'}
+          variant="filled"
+          icon={<NotificationsActive />}
+          sx={{
+            borderRadius: 2,
+            alignItems: 'center',
+            '& .MuiAlert-message': { width: '100%' },
+          }}
+          action={
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+              {audioBlocked && soundEnabled && (
+                <Button
+                  size="small"
+                  variant="contained"
+                  color="inherit"
+                  onClick={triggerAlarmBeep}
+                  sx={{
+                    bgcolor: '#FFFFFF',
+                    color: '#991B1B',
+                    fontWeight: 800,
+                    whiteSpace: 'nowrap',
+                    '&:hover': { bgcolor: '#FEE2E2' },
+                  }}
+                >
+                  Enable Sound Alert
+                </Button>
+              )}
+              <Button
+                size="small"
+                variant="outlined"
+                color="inherit"
+                startIcon={soundEnabled ? <VolumeOff /> : <VolumeUp />}
+                onClick={() => setSoundEnabled((prev) => !prev)}
+                sx={{ fontWeight: 700, whiteSpace: 'nowrap', borderColor: 'rgba(255,255,255,0.6)' }}
+              >
+                {soundEnabled ? 'Mute Alarm' : 'Resume Alarm'}
+              </Button>
+            </Stack>
+          }
+        >
+          <Typography variant="body2" fontWeight={800}>
+            {unacceptedOrders.length} Order{unacceptedOrders.length > 1 ? 's' : ''} Accept hone ka
+            intezaar kar {unacceptedOrders.length > 1 ? 'rahe hain' : 'raha hai'}!
+            {soundEnabled && !audioBlocked ? ' (Sound Alert Ringing...)' : ''}
+          </Typography>
+          <Typography variant="caption" sx={{ display: 'block', opacity: 0.95 }}>
+            Jab tak sabhi new/scheduled orders Accept ya Reject nahi honge, alert band nahi hoga.
+            {hasPendingUpiVerify
+              ? ' UPI order par pehle Verify Payment dabayein, phir Accept karein.'
+              : ''}
+          </Typography>
+        </Alert>
+      )}
+
       <Paper
         className="ck-card"
         sx={{
@@ -202,6 +415,30 @@ export default function LiveOrdersTab({
             onClick={() => setScheduledOnly((prev) => !prev)}
             sx={{ fontWeight: 700, height: 36 }}
           />
+
+          <Button
+            size="small"
+            variant={soundEnabled ? 'contained' : 'outlined'}
+            color={soundEnabled ? 'warning' : 'inherit'}
+            startIcon={soundEnabled ? <VolumeUp fontSize="small" /> : <VolumeOff fontSize="small" />}
+            onClick={() => {
+              const next = !soundEnabled;
+              setSoundEnabled(next);
+              if (next) triggerAlarmBeep();
+            }}
+            sx={{ height: 36, fontWeight: 700, whiteSpace: 'nowrap' }}
+          >
+            {soundEnabled ? 'Sound Alert: ON' : 'Sound Alert: OFF'}
+          </Button>
+
+          <Button
+            size="small"
+            variant="outlined"
+            onClick={triggerAlarmBeep}
+            sx={{ height: 36, fontWeight: 700, whiteSpace: 'nowrap' }}
+          >
+            Test Ring
+          </Button>
         </Box>
 
         <TextField
@@ -249,7 +486,7 @@ export default function LiveOrdersTab({
                 const riderRejected = isOrderDeliveryRejected(ord);
                 const riderName = getOrderAssignedRiderName(ord);
                 const lastRejectLog = getLastRejectionLog(ord);
-                const isNew = ['new', 'pending', 'placed'].includes(
+                const isNew = PENDING_ACCEPT_STATUSES.includes(
                   String(ord.status || '').trim().toLowerCase()
                 );
                 const isTerminal = ['Delivered', 'Cancelled', 'Rejected', 'Refunded'].includes(
@@ -285,7 +522,9 @@ export default function LiveOrdersTab({
                     key={ord._id}
                     hover
                     sx={
-                      isScheduled && !isTerminal
+                      isNew
+                        ? { bgcolor: 'rgba(239, 68, 68, 0.06)' }
+                        : isScheduled && !isTerminal
                         ? { bgcolor: 'rgba(245, 158, 11, 0.06)' }
                         : undefined
                     }
