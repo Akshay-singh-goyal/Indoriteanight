@@ -12,6 +12,7 @@ function resolveBackendOrigin() {
     return envSocketUrl.replace(/\/+$/, '');
   }
 
+  
   const envApiUrl = import.meta?.env?.VITE_API_URL?.trim();
   if (envApiUrl) {
     return envApiUrl.replace(/\/api\/?$/, '').replace(/\/+$/, '');

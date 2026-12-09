@@ -1,4 +1,3 @@
-
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -50,6 +49,9 @@ import {
   History,
   Schedule,
   Phone,
+  Lock,
+  LockOpen,
+  EventAvailable,
 } from '@mui/icons-material';
 import { erpApi, socket, connectSocket } from '../services/api';
 import BannerAndStoriesSection from '../components/BannerAndStoriesSection';
@@ -91,6 +93,50 @@ const DEFAULT_CUSTOMER_FORM = {
   cookingInstructions: '',
   paymentMethod: 'UPI',
 };
+
+// Server/Socket se aane wale sabhi open/close flags ko safely normalize karta hai
+function resolveIncomingOpenState(incoming) {
+  if (!incoming || typeof incoming !== 'object') return undefined;
+  if (incoming.temporaryPause === true || incoming.isClosed === true) return false;
+  if (
+    incoming.isKitchenOpen === false ||
+    incoming.isOpen === false ||
+    incoming.acceptingOrders === false
+  ) {
+    return false;
+  }
+  if (
+    incoming.isKitchenOpen === true ||
+    incoming.isOpen === true ||
+    incoming.acceptingOrders === true ||
+    incoming.isClosed === false
+  ) {
+    return true;
+  }
+  return undefined;
+}
+
+function mergeStoreSettings(prev, incoming) {
+  if (!incoming || typeof incoming !== 'object') return prev;
+  const resolvedOpen = resolveIncomingOpenState(incoming);
+  if (resolvedOpen === undefined) {
+    return { ...(prev || {}), ...incoming };
+  }
+  return {
+    ...(prev || {}),
+    ...incoming,
+    isOpen: resolvedOpen,
+    isKitchenOpen: resolvedOpen,
+    acceptingOrders: resolvedOpen,
+    isClosed: !resolvedOpen,
+    temporaryPause:
+      incoming.temporaryPause !== undefined
+        ? Boolean(incoming.temporaryPause)
+        : resolvedOpen
+        ? false
+        : Boolean(prev?.temporaryPause),
+  };
+}
 
 function sanitizePhone10(value) {
   return String(value || '').replace(/\D/g, '').slice(-10);
@@ -254,7 +300,7 @@ function parseHM(str, fallbackMin) {
   return hours * 60 + mins;
 }
 
-// Kitchen ke operating window ke andar agle 24 ghante ke 15-min slots.
+// Kitchen ke operating window ke andar agle 48 ghante ke 15-min slots.
 // storeConfig.openingTime / closingTime ("HH:mm") chahiye, default 22:00 -> 07:30
 function buildScheduleSlots(storeConfig, now = new Date()) {
   const open = parseHM(storeConfig?.openingTime, 22 * 60);
@@ -271,12 +317,12 @@ function buildScheduleSlots(storeConfig, now = new Date()) {
   start.setSeconds(0, 0);
   start.setMinutes(Math.ceil(start.getMinutes() / step) * step);
 
-  const end = now.getTime() + 24 * 3600000;
+  const end = now.getTime() + 48 * 3600000;
   const todayStr = now.toDateString();
   const tomorrowStr = new Date(now.getTime() + 86400000).toDateString();
   const slots = [];
 
-  for (let t = start.getTime(); t <= end && slots.length < 64; t += step * 60000) {
+  for (let t = start.getTime(); t <= end && slots.length < 72; t += step * 60000) {
     const d = new Date(t);
     const min = d.getHours() * 60 + d.getMinutes();
     if (!inWindow(min)) continue;
@@ -289,6 +335,26 @@ function buildScheduleSlots(storeConfig, now = new Date()) {
     const time = d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
     slots.push({ value: d.toISOString(), label: `${day}, ${time}` });
   }
+
+  // Fallback agar koi slot window se match na kare toh next 12 hours ke 30-min slots
+  if (slots.length === 0) {
+    for (let i = 1; i <= 24; i += 1) {
+      const d = new Date(start.getTime() + i * 30 * 60000);
+      const day =
+        d.toDateString() === todayStr
+          ? 'Aaj'
+          : d.toDateString() === tomorrowStr
+          ? 'Kal'
+          : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+      const time = d.toLocaleTimeString('en-IN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      });
+      slots.push({ value: d.toISOString(), label: `${day}, ${time}` });
+    }
+  }
+
   return slots;
 }
 
@@ -325,6 +391,9 @@ function buildWhatsAppOrderLink(order) {
     [
       `☕ *Chai & Kitchen Bill — ${order.orderNumber}*`,
       `Status: *${order.status}*`,
+      order.isScheduled && order.scheduledFor
+        ? `Scheduled For: *${formatDateTime(order.scheduledFor)}*`
+        : '',
       itemsList,
       `Subtotal: ₹${order.subtotal ?? order.totalAmount}`,
       order.deliveryFee > 0 ? `Delivery Fee: ₹${order.deliveryFee}` : 'Delivery Fee: FREE',
@@ -493,7 +562,12 @@ function OrderLiveInfo({ order, storeConfig }) {
           <Typography variant="body2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
             Aapka order raaste mein hai
           </Typography>
-          <Chip size="small" color="success" label="LIVE" sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800 }} />
+          <Chip
+            size="small"
+            color="success"
+            label="LIVE"
+            sx={{ height: 18, fontSize: '0.62rem', fontWeight: 800 }}
+          />
         </Stack>
         {rider && (rider.name || rider.phone || rider.vehicleNumber) ? (
           <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1} sx={{ mt: 1 }}>
@@ -588,7 +662,9 @@ function OrderLiveInfo({ order, storeConfig }) {
       }}
     >
       <Typography variant="caption" sx={{ color: CHAI_THEME.inkMuted, fontWeight: 700 }}>
-        {waiting ? 'Estimated time (kitchen accept karne par confirm hoga)' : 'Aapka order is time mein pahunchega'}
+        {waiting
+          ? 'Estimated time (kitchen accept karne par confirm hoga)'
+          : 'Aapka order is time mein pahunchega'}
       </Typography>
       {remaining > 0 ? (
         <Typography
@@ -647,7 +723,7 @@ export default function CustomerStorefront() {
   const [appliedCoupon, setAppliedCoupon] = useState(null);
   const [placingOrder, setPlacingOrder] = useState(false);
 
-  // Schedule order (kitchen band hone par)
+  // Schedule order (kitchen band hone par auto 'LATER', ya open hone par customer choose kare)
   const [scheduleMode, setScheduleMode] = useState('NOW'); // NOW | LATER
   const [scheduledSlot, setScheduledSlot] = useState('');
 
@@ -688,7 +764,6 @@ export default function CustomerStorefront() {
 
   useEffect(() => {
     placedOrderRef.current = placedOrder;
-    // Refresh ke baad order wapas laane ke liye order number save karo
     if (placedOrder?.orderNumber) {
       try {
         localStorage.setItem(ACTIVE_ORDER_STORAGE_KEY, placedOrder.orderNumber);
@@ -735,14 +810,62 @@ export default function CustomerStorefront() {
     customerForm.paymentMethod,
   ]);
 
+  // Storefront + live /store/settings dono fetch karke merge karta hai taaki Admin ka status turant dikhe
   const loadStorefront = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const res = await erpApi.getStorefrontConfig();
-        setStoreConfig(res?.settings || null);
-        setCategories(Array.isArray(res?.categories) ? res.categories : []);
-        setProducts(Array.isArray(res?.products) ? res.products : []);
+        const [frontRes, settingsRes] = await Promise.allSettled([
+          erpApi.getStorefrontConfig(),
+          typeof erpApi?.getStoreSettings === 'function'
+            ? erpApi.getStoreSettings()
+            : Promise.resolve(null),
+        ]);
+
+        const front = frontRes.status === 'fulfilled' ? frontRes.value : null;
+        const settingsRaw = settingsRes.status === 'fulfilled' ? settingsRes.value : null;
+        const liveSettings = settingsRaw?.settings || settingsRaw?.data?.settings || settingsRaw || null;
+
+        if (!front && !liveSettings && frontRes.status === 'rejected') {
+          throw frontRes.reason;
+        }
+
+        if (front) {
+          if (Array.isArray(front.categories)) setCategories(front.categories);
+          if (Array.isArray(front.products)) setProducts(front.products);
+        }
+
+        const frontSettings = front?.settings || null;
+        const combined = {
+          ...(frontSettings || {}),
+          ...(liveSettings || {}),
+        };
+
+        if (Object.keys(combined).length > 0) {
+          // Dono sources me se kisi ek par bhi explicit close/pause ho toh closed maana jayega
+          const explicitClosed =
+            frontSettings?.temporaryPause === true ||
+            frontSettings?.isClosed === true ||
+            frontSettings?.isOpen === false ||
+            frontSettings?.isKitchenOpen === false ||
+            liveSettings?.temporaryPause === true ||
+            liveSettings?.isClosed === true ||
+            liveSettings?.isOpen === false ||
+            liveSettings?.isKitchenOpen === false;
+
+          setStoreConfig((prev) =>
+            mergeStoreSettings(prev, {
+              ...combined,
+              ...(explicitClosed
+                ? {
+                    isOpen: false,
+                    isKitchenOpen: false,
+                    isClosed: true,
+                  }
+                : {}),
+            })
+          );
+        }
       } catch (err) {
         if (!silent) {
           showToast('error', err?.message || 'Storefront load nahi ho paya.');
@@ -753,6 +876,20 @@ export default function CustomerStorefront() {
     },
     [showToast]
   );
+
+  // Strict check: agar temporaryPause ya koi bhi Open/Closed flag band ho toh kitchen CLOSED
+  const isKitchenAcceptingOrders = useMemo(() => {
+    if (!storeConfig) return true;
+    if (storeConfig.temporaryPause === true) return false;
+    if (storeConfig.isClosed === true) return false;
+    if (storeConfig.isOpen === false) return false;
+    if (storeConfig.isKitchenOpen === false) return false;
+    if (storeConfig.acceptingOrders === false) return false;
+    return true;
+  }, [storeConfig]);
+
+  const operatingText =
+    storeConfig?.operatingHoursText || '10:00 PM – 7:30 AM • Fresh Kulhad & Snacks';
 
   // Ek jagah se order update apply (socket + polling dono yahi use karte hain)
   const applyOrderUpdate = useCallback(
@@ -833,7 +970,6 @@ export default function CustomerStorefront() {
     loadStorefront();
     connectSocket?.();
 
-    // Page refresh ke baad active order wapas laao
     let savedNumber = '';
     try {
       savedNumber = localStorage.getItem(ACTIVE_ORDER_STORAGE_KEY) || '';
@@ -863,7 +999,10 @@ export default function CustomerStorefront() {
     }
 
     const handleStoreUpdate = (updated) => {
-      if (updated) setStoreConfig((prev) => ({ ...(prev || {}), ...updated }));
+      if (updated) {
+        const nextSettings = updated?.settings || updated;
+        setStoreConfig((prev) => mergeStoreSettings(prev, nextSettings));
+      }
     };
     const handleMenuUpdate = () => {
       loadStorefront(true);
@@ -872,6 +1011,7 @@ export default function CustomerStorefront() {
       const n = placedOrderRef.current?.orderNumber;
       if (n) socket?.emit?.('order:subscribe', { orderNumber: n });
       refreshActiveOrder();
+      loadStorefront(true);
     };
 
     socket?.on?.('store:updated', handleStoreUpdate);
@@ -889,7 +1029,23 @@ export default function CustomerStorefront() {
     };
   }, [loadStorefront, applyOrderUpdate, refreshActiveOrder]);
 
-  // Backup: socket miss ho jaye toh bhi har 15s refresh + tab wapas aane par refresh
+  // Periodic storefront status sync (har 15s + tab focus/visible par sync)
+  useEffect(() => {
+    const id = setInterval(() => loadStorefront(true), 15000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') loadStorefront(true);
+    };
+    const onFocus = () => loadStorefront(true);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [loadStorefront]);
+
+  // Backup: active order polling
   const activeOrderNumber = placedOrder?.orderNumber;
   const activeOrderTerminal = isOrderTerminal(placedOrder);
   useEffect(() => {
@@ -1061,6 +1217,8 @@ export default function CustomerStorefront() {
       'success',
       mergingIntoOrderId
         ? `${product.name} same bill ke liye add kiya gaya.`
+        : !isKitchenAcceptingOrders
+        ? `${product.name} schedule cart mein add hua.`
         : `${product.name} cart mein add hua.`
     );
   };
@@ -1140,29 +1298,43 @@ export default function CustomerStorefront() {
 
   const grandTotal = Math.max(0, subtotal - discountAmount + deliveryFee + taxAmount + cleanTip);
 
-  // Supports both `isOpen` and `isKitchenOpen` from backend settings
-  const rawKitchenOpen =
-    storeConfig?.isOpen !== undefined
-      ? Boolean(storeConfig.isOpen)
-      : storeConfig?.isKitchenOpen !== undefined
-      ? Boolean(storeConfig.isKitchenOpen)
-      : true;
-
-  const isKitchenAcceptingOrders = Boolean(rawKitchenOpen && !storeConfig?.temporaryPause);
   const mustSchedule = Boolean(storeConfig) && !isKitchenAcceptingOrders && !isMergingSameBill;
   const isScheduledOrder = !isMergingSameBill && (mustSchedule || scheduleMode === 'LATER');
 
-  const scheduleSlots = useMemo(
-    () => (checkoutOpen ? buildScheduleSlots(storeConfig) : []),
-    [checkoutOpen, storeConfig]
-  );
+  // Slots hamesha available rakho taaki closed hone par bhi user storefront/cart se slot select kar sake
+  const scheduleSlots = useMemo(() => buildScheduleSlots(storeConfig), [storeConfig]);
 
   useEffect(() => {
-    if (!checkoutOpen || !isScheduledOrder) return;
     if (!scheduleSlots.some((s) => s.value === scheduledSlot)) {
       setScheduledSlot(scheduleSlots[0]?.value || '');
     }
-  }, [checkoutOpen, isScheduledOrder, scheduleSlots, scheduledSlot]);
+  }, [scheduleSlots, scheduledSlot]);
+
+  useEffect(() => {
+    if (mustSchedule) {
+      setScheduleMode('LATER');
+    }
+  }, [mustSchedule]);
+
+  const selectedSlotLabel = useMemo(
+    () => scheduleSlots.find((s) => s.value === scheduledSlot)?.label || '',
+    [scheduleSlots, scheduledSlot]
+  );
+
+  const handleOpenScheduleAction = () => {
+    setScheduleMode('LATER');
+    if (cart.length > 0 && meetsMinimumOrder) {
+      setCheckoutOpen(true);
+    } else if (cart.length > 0) {
+      setCartOpen(true);
+    } else {
+      document.getElementById('storefront-menu-section')?.scrollIntoView({ behavior: 'smooth' });
+      showToast(
+        'info',
+        'Pehle menu se apni pasand ki chai & snacks add karein, phir time slot schedule karein.'
+      );
+    }
+  };
 
   const handleApplyCoupon = async () => {
     if (!couponCode.trim()) return;
@@ -1191,6 +1363,7 @@ export default function CustomerStorefront() {
       showToast('error', err?.message || 'Coupon apply nahi ho paya.');
     }
   };
+
   const handlePlaceOrder = async (e) => {
     if (e) e.preventDefault();
     if (placingOrder) return;
@@ -1214,8 +1387,11 @@ export default function CustomerStorefront() {
       showToast('warning', 'Aapka cart khali hai.');
       return;
     }
-    if (isScheduledOrder && !scheduledSlot) {
-      showToast('warning', 'Order schedule karne ke liye time slot chunein.');
+
+    const effectiveScheduled = !isMergingSameBill && (!isKitchenAcceptingOrders || isScheduledOrder);
+    if (effectiveScheduled && !scheduledSlot) {
+      setScheduleMode('LATER');
+      showToast('warning', 'Kitchen abhi band hai — order schedule karne ke liye time slot chunein.');
       return;
     }
 
@@ -1243,9 +1419,10 @@ export default function CustomerStorefront() {
         cookingInstructions: customerForm.cookingInstructions.trim(),
         paymentMethod: customerForm.paymentMethod || 'UPI',
         ...(appliedCoupon?.code ? { couponCode: appliedCoupon.code } : {}),
-        isScheduled: Boolean(isScheduledOrder),
-        scheduledFor: isScheduledOrder ? scheduledSlot : null,
-        autoCancelIfNotAccepted: Boolean(isScheduledOrder),
+        isScheduled: Boolean(effectiveScheduled),
+        scheduledFor: effectiveScheduled ? scheduledSlot : null,
+        autoCancelIfNotAccepted: Boolean(effectiveScheduled),
+        allowWhenClosed: Boolean(effectiveScheduled),
         items: cart.map((c) => ({
           productId: c.productId,
           name: c.name,
@@ -1282,7 +1459,7 @@ export default function CustomerStorefront() {
       setAppliedCoupon(null);
       setCouponCode('');
       setMergingIntoOrderId('');
-      setScheduleMode('NOW');
+      if (!mustSchedule) setScheduleMode('NOW');
       setCustomerForm((prev) => ({ ...prev, cookingInstructions: '' }));
       setCheckoutOpen(false);
       setCartOpen(false);
@@ -1296,7 +1473,7 @@ export default function CustomerStorefront() {
           'success',
           `Items bill ${createdOrd.orderNumber} mein add ho gaye! Updated total: ₹${createdOrd.totalAmount}`
         );
-      } else if (isScheduledOrder) {
+      } else if (effectiveScheduled) {
         showToast(
           'success',
           `Order ${createdOrd.orderNumber} ${formatDateTime(scheduledSlot)} ke liye schedule ho gaya!`
@@ -1399,8 +1576,6 @@ export default function CustomerStorefront() {
 
   const totalCartItems = cart.reduce((s, c) => s + Number(c.qty || 1), 0);
   const trackedRider = getRiderDetails(trackedOrder);
-  const operatingText =
-    storeConfig?.operatingHoursText || '10:00 PM – 7:30 AM • Fresh Kulhad & Snacks';
 
   return (
     <Box
@@ -1453,7 +1628,7 @@ export default function CustomerStorefront() {
               <LocalCafe fontSize="small" />
             </Box>
             <Box sx={{ minWidth: 0 }}>
-              <Stack direction="row" spacing={1} alignItems="center">
+              <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
                 <Typography
                   variant="subtitle1"
                   fontWeight={800}
@@ -1462,15 +1637,33 @@ export default function CustomerStorefront() {
                 >
                   {storeConfig?.businessName || storeConfig?.storeName || 'Kulhad & Masala Chai'}
                 </Typography>
+
+                {/* Read-Only Live Kitchen Status Badge (Admin Dashboard se hi change hoga) */}
                 <Chip
                   size="small"
-                  label={isKitchenAcceptingOrders ? 'Brewing Now' : 'Closed'}
+                  icon={
+                    isKitchenAcceptingOrders ? (
+                      <LockOpen sx={{ fontSize: '13px !important' }} />
+                    ) : (
+                      <Lock sx={{ fontSize: '13px !important' }} />
+                    )
+                  }
+                  label={
+                    isKitchenAcceptingOrders
+                      ? 'Open Now'
+                      : storeConfig?.temporaryPause
+                      ? 'Paused • Schedule Open'
+                      : 'Closed • Schedule Open'
+                  }
                   sx={{
-                    height: 20,
-                    fontSize: '0.66rem',
-                    fontWeight: 700,
-                    bgcolor: isKitchenAcceptingOrders ? '#FEF3C7' : '#FEE2E2',
-                    color: isKitchenAcceptingOrders ? '#92400E' : '#991B1B',
+                    height: 22,
+                    fontSize: '0.67rem',
+                    fontWeight: 800,
+                    bgcolor: isKitchenAcceptingOrders ? '#DCFCE7' : '#FEE2E2',
+                    color: isKitchenAcceptingOrders ? '#166534' : '#991B1B',
+                    '& .MuiChip-icon': {
+                      color: isKitchenAcceptingOrders ? '#166534' : '#991B1B',
+                    },
                   }}
                 />
               </Stack>
@@ -1547,6 +1740,123 @@ export default function CustomerStorefront() {
       </Paper>
 
       <Container maxWidth="lg" sx={{ pt: { xs: 2, sm: 3 }, px: { xs: 1.5, sm: 3 } }}>
+        {/* PROMINENT KITCHEN CLOSED + CUSTOMER SCHEDULE BANNER */}
+        {storeConfig && !isKitchenAcceptingOrders && (
+          <Paper
+            elevation={0}
+            sx={{
+              p: { xs: 2, sm: 2.5 },
+              mb: 2.5,
+              borderRadius: 3.5,
+              bgcolor: '#FEF2F2',
+              border: '2px solid #EF4444',
+              boxShadow: '0 8px 24px rgba(185, 28, 28, 0.1)',
+            }}
+          >
+            <Stack
+              direction={{ xs: 'column', md: 'row' }}
+              justifyContent="space-between"
+              alignItems={{ xs: 'flex-start', md: 'center' }}
+              spacing={2}
+            >
+              <Box sx={{ flex: 1 }}>
+                <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                  <Chip
+                    size="small"
+                    icon={<Lock sx={{ fontSize: 14 }} />}
+                    label={
+                      storeConfig?.temporaryPause
+                        ? 'KITCHEN TEMPORARILY PAUSED'
+                        : 'KITCHEN CLOSED NOW'
+                    }
+                    sx={{
+                      bgcolor: '#B91C1C',
+                      color: '#FFFFFF',
+                      fontWeight: 800,
+                      fontSize: '0.7rem',
+                    }}
+                  />
+                  <Chip
+                    size="small"
+                    icon={<EventAvailable sx={{ fontSize: 14 }} />}
+                    label="Pre-Order / Schedule Active"
+                    sx={{
+                      bgcolor: '#FEF3C7',
+                      color: '#92400E',
+                      fontWeight: 800,
+                      fontSize: '0.7rem',
+                      border: '1px solid #F59E0B',
+                    }}
+                  />
+                </Stack>
+
+                <Typography variant="h6" fontWeight={800} sx={{ color: '#7F1D1D', mt: 1 }}>
+                  {storeConfig?.closedMessage ||
+                    `Kitchen abhi ${
+                      storeConfig?.temporaryPause ? 'paused' : 'band'
+                    } hai — par aap apna order advance me schedule kar sakte hain!`}
+                </Typography>
+
+                <Typography variant="body2" sx={{ color: '#991B1B', mt: 0.4 }}>
+                  {storeConfig?.pauseReason ? `Reason: ${storeConfig.pauseReason} • ` : ''}
+                  Timing: <strong>{operatingText}</strong>. Agar scheduled time tak kitchen order
+                  accept nahi karta, toh order auto-cancel ho jayega.
+                </Typography>
+              </Box>
+
+              {/* Quick Slot Selector + Schedule Button (Sirf Customer ke liye) */}
+              <Stack
+                spacing={1}
+                sx={{
+                  width: { xs: '100%', md: 290 },
+                  flexShrink: 0,
+                  bgcolor: '#FFFFFF',
+                  p: 1.5,
+                  borderRadius: 2.5,
+                  border: '1px solid #FCA5A5',
+                }}
+              >
+                <TextField
+                  select
+                  fullWidth
+                  size="small"
+                  label="Select Delivery Slot"
+                  value={scheduledSlot}
+                  onChange={(e) => {
+                    setScheduledSlot(e.target.value);
+                    setScheduleMode('LATER');
+                  }}
+                >
+                  {scheduleSlots.map((s) => (
+                    <MenuItem key={s.value} value={s.value}>
+                      {s.label}
+                    </MenuItem>
+                  ))}
+                </TextField>
+
+                <Button
+                  fullWidth
+                  variant="contained"
+                  startIcon={<Schedule />}
+                  onClick={handleOpenScheduleAction}
+                  sx={{
+                    bgcolor: '#B91C1C',
+                    color: '#FFFFFF',
+                    fontWeight: 800,
+                    borderRadius: 2,
+                    textTransform: 'none',
+                    '&:hover': { bgcolor: '#991B1B' },
+                  }}
+                >
+                  {cart.length > 0
+                    ? `Schedule Order (${selectedSlotLabel || 'Select Slot'})`
+                    : 'Menu Dekhein & Schedule Karein'}
+                </Button>
+              </Stack>
+            </Stack>
+          </Paper>
+        )}
+
         {/* Warm Chai Welcome Strip */}
         <Paper
           elevation={0}
@@ -1554,7 +1864,9 @@ export default function CustomerStorefront() {
             p: { xs: 2, sm: 2.5 },
             mb: 2.5,
             borderRadius: 3.5,
-            background: 'linear-gradient(120deg, #451A03 0%, #9A3412 58%, #D97706 100%)',
+            background: isKitchenAcceptingOrders
+              ? 'linear-gradient(120deg, #451A03 0%, #9A3412 58%, #D97706 100%)'
+              : 'linear-gradient(120deg, #27272A 0%, #7C2D12 65%, #B45309 100%)',
             color: '#FFFDF9',
             display: 'flex',
             flexDirection: { xs: 'column', sm: 'row' },
@@ -1565,48 +1877,42 @@ export default function CustomerStorefront() {
         >
           <Box>
             <Typography variant="overline" sx={{ color: '#FDE68A', letterSpacing: 1.2, fontWeight: 700 }}>
-              GARAM CHAI • KULHAD &amp; SNACKS
+              {isKitchenAcceptingOrders
+                ? 'GARAM CHAI • KULHAD & SNACKS'
+                : 'KITCHEN CLOSED • ADVANCE ORDER SCHEDULING OPEN'}
             </Typography>
             <Typography variant="h6" fontWeight={800} sx={{ lineHeight: 1.25, mt: 0.25 }}>
-              Kadak Masala Chai aur Tazaa Nashta — Seedha Aapke Darwaze Par
+              {isKitchenAcceptingOrders
+                ? 'Kadak Masala Chai aur Tazaa Nashta — Seedha Aapke Darwaze Par'
+                : 'Aaj Raat Ya Kal Ke Liye Apni Chai & Snacks Abhi Schedule Karein'}
             </Typography>
             <Typography variant="body2" sx={{ color: '#FFEDD5', mt: 0.5, opacity: 0.92 }}>
               Min order ₹{MIN_ORDER_SUBTOTAL} • Free delivery above ₹
               {Number(storeConfig?.freeDeliveryThreshold || 199)}
             </Typography>
           </Box>
-          <Button
-            variant="contained"
-            onClick={() =>
-              document.getElementById('storefront-menu-section')?.scrollIntoView({ behavior: 'smooth' })
-            }
-            sx={{
-              bgcolor: '#FFFDF9',
-              color: CHAI_THEME.primary,
-              fontWeight: 800,
-              borderRadius: 2.5,
-              px: 2.5,
-              flexShrink: 0,
-              '&:hover': { bgcolor: '#FEF3C7' },
-            }}
-          >
-            Explore Menu
-          </Button>
+
+          <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ flexShrink: 0 }}>
+            <Button
+              variant="contained"
+              onClick={() =>
+                document.getElementById('storefront-menu-section')?.scrollIntoView({ behavior: 'smooth' })
+              }
+              sx={{
+                bgcolor: '#FFFDF9',
+                color: CHAI_THEME.primary,
+                fontWeight: 800,
+                borderRadius: 2.5,
+                px: 2.5,
+                '&:hover': { bgcolor: '#FEF3C7' },
+              }}
+            >
+              {isKitchenAcceptingOrders ? 'Explore Menu' : 'Browse & Schedule'}
+            </Button>
+          </Stack>
         </Paper>
 
         <BannerAndStoriesSection onNavigateLink={handleBannerNavigate} />
-
-        {/* Kitchen band hone par user ko dikhao + schedule option */}
-        {storeConfig && !isKitchenAcceptingOrders && (
-          <Alert severity="warning" icon={<Schedule />} sx={{ mb: 2, borderRadius: 2.5 }}>
-            <strong>
-              Kitchen abhi {storeConfig?.temporaryPause ? 'temporarily paused' : 'band'} hai.
-            </strong>{' '}
-            Timing: {operatingText}. Aap menu se items chunke apna order baad ke liye{' '}
-            <strong>schedule</strong> kar sakte hain. Agar kitchen scheduled time tak order accept
-            nahi karta, toh order auto-cancel ho jayega.
-          </Alert>
-        )}
 
         {/* Active / Placed Order Card */}
         {placedOrder && (
@@ -1664,7 +1970,7 @@ export default function CustomerStorefront() {
                       size="small"
                       variant="outlined"
                       icon={<Schedule sx={{ fontSize: 14 }} />}
-                      label="Scheduled"
+                      label={`Scheduled: ${formatDateTime(placedOrder.scheduledFor)}`}
                       sx={{ fontWeight: 700 }}
                     />
                   )}
@@ -1976,11 +2282,21 @@ export default function CustomerStorefront() {
                           borderRadius: 2,
                           fontWeight: 700,
                           px: 2,
-                          bgcolor: CHAI_THEME.primary,
-                          '&:hover': { bgcolor: CHAI_THEME.primaryHover },
+                          bgcolor: !inStock
+                            ? undefined
+                            : isKitchenAcceptingOrders
+                            ? CHAI_THEME.primary
+                            : '#B45309',
+                          '&:hover': {
+                            bgcolor: isKitchenAcceptingOrders ? CHAI_THEME.primaryHover : '#92400E',
+                          },
                         }}
                       >
-                        {!inStock ? 'Out of Stock' : 'Add +'}
+                        {!inStock
+                          ? 'Out of Stock'
+                          : isKitchenAcceptingOrders
+                          ? 'Add +'
+                          : 'Schedule +'}
                       </Button>
                     </Box>
                   </Card>
@@ -2024,7 +2340,7 @@ export default function CustomerStorefront() {
                 ? `Add ₹${remainingForMinimum} more (Min ₹${MIN_ORDER_SUBTOTAL})`
                 : isKitchenAcceptingOrders
                 ? 'Ready to order'
-                : 'Kitchen band — order schedule karein'}
+                : `Closed • Schedule: ${selectedSlotLabel || 'Select slot'}`}
             </Typography>
           </Box>
           <Button
@@ -2038,7 +2354,7 @@ export default function CustomerStorefront() {
               '&:hover': { bgcolor: '#F59E0B' },
             }}
           >
-            View Cart
+            {isKitchenAcceptingOrders ? 'View Cart' : 'Schedule Cart'}
           </Button>
         </Paper>
       )}
@@ -2123,7 +2439,7 @@ export default function CustomerStorefront() {
             onClick={confirmCustomItem}
             sx={{ bgcolor: CHAI_THEME.primary, fontWeight: 700, '&:hover': { bgcolor: CHAI_THEME.primaryHover } }}
           >
-            Add to Cart
+            {isKitchenAcceptingOrders ? 'Add to Cart' : 'Add to Schedule'}
           </Button>
         </DialogActions>
       </Dialog>
@@ -2243,7 +2559,7 @@ export default function CustomerStorefront() {
             )}
           </Box>
 
-          {/* Bottom Summary + Min ₹120 Alert */}
+          {/* Bottom Summary + Min ₹120 Alert + Schedule Picker */}
           {cart.length > 0 && (
             <Box
               sx={{
@@ -2276,11 +2592,34 @@ export default function CustomerStorefront() {
               {mustSchedule && (
                 <Paper
                   elevation={0}
-                  sx={{ p: 1.25, mb: 1.25, borderRadius: 2, bgcolor: '#FFFBEB', border: '1px solid #FCD34D' }}
+                  sx={{
+                    p: 1.25,
+                    mb: 1.25,
+                    borderRadius: 2,
+                    bgcolor: '#FEF2F2',
+                    border: '1px solid #FCA5A5',
+                  }}
                 >
-                  <Typography variant="caption" fontWeight={700} sx={{ color: '#92400E' }}>
-                    Kitchen abhi band hai — checkout par aap order schedule kar sakte hain.
+                  <Typography variant="caption" fontWeight={800} sx={{ color: '#991B1B', display: 'block', mb: 0.75 }}>
+                    Kitchen abhi band hai — apna Schedule Time chunein:
                   </Typography>
+                  <TextField
+                    select
+                    fullWidth
+                    size="small"
+                    value={scheduledSlot}
+                    onChange={(e) => {
+                      setScheduledSlot(e.target.value);
+                      setScheduleMode('LATER');
+                    }}
+                    sx={{ bgcolor: '#FFFFFF' }}
+                  >
+                    {scheduleSlots.map((s) => (
+                      <MenuItem key={s.value} value={s.value}>
+                        {s.label}
+                      </MenuItem>
+                    ))}
+                  </TextField>
                 </Paper>
               )}
 
@@ -2319,6 +2658,7 @@ export default function CustomerStorefront() {
                 disabled={!meetsMinimumOrder}
                 onClick={() => {
                   if (!meetsMinimumOrder) return;
+                  if (mustSchedule) setScheduleMode('LATER');
                   setCartOpen(false);
                   setCheckoutOpen(true);
                 }}
@@ -2332,6 +2672,8 @@ export default function CustomerStorefront() {
               >
                 {!meetsMinimumOrder
                   ? `Add ₹${remainingForMinimum} more (Min ₹${MIN_ORDER_SUBTOTAL})`
+                  : mustSchedule
+                  ? 'Proceed to Schedule Order'
                   : 'Proceed to Checkout'}
               </Button>
             </Box>
@@ -2355,6 +2697,8 @@ export default function CustomerStorefront() {
         <DialogTitle sx={{ fontWeight: 800, color: CHAI_THEME.ink }}>
           {isMergingSameBill
             ? `Add Items to Bill #${placedOrder.orderNumber}`
+            : mustSchedule
+            ? 'Schedule Your Order'
             : 'Delivery & Payment Details'}
         </DialogTitle>
         <DialogContent dividers sx={{ borderColor: CHAI_THEME.border }}>
@@ -2394,28 +2738,65 @@ export default function CustomerStorefront() {
                   onChange={(e) => setCustomerForm((p) => ({ ...p, area: e.target.value }))}
                 />
 
-                {/* Delivery time: abhi ya schedule */}
+                {/* Delivery time: Abhi ya Schedule (Kitchen closed hone par Abhi disabled) */}
                 <Box
                   sx={{
                     p: 1.5,
                     borderRadius: 2.5,
-                    bgcolor: CHAI_THEME.surfaceWarm,
-                    border: `1px solid ${CHAI_THEME.border}`,
+                    bgcolor: mustSchedule ? '#FEF2F2' : CHAI_THEME.surfaceWarm,
+                    border: `1px solid ${mustSchedule ? '#FCA5A5' : CHAI_THEME.border}`,
                   }}
                 >
-                  <Typography variant="subtitle2" fontWeight={800} sx={{ color: CHAI_THEME.ink }}>
+                  <Typography variant="subtitle2" fontWeight={800} sx={{ color: CHAI_THEME.ink, mb: 1 }}>
                     Delivery Time
                   </Typography>
-                  {mustSchedule ? (
-                    <Alert severity="warning" sx={{ mt: 1, borderRadius: 2, py: 0.25 }}>
-                      Kitchen abhi band hai. Neeche se apna delivery slot chunein.
+
+                  {mustSchedule && (
+                    <Alert severity="error" sx={{ mb: 1.25, borderRadius: 2, py: 0.25 }}>
+                      Kitchen abhi band hai — immediate delivery available nahi hai. Neeche apna
+                      schedule time select karein.
                     </Alert>
-                  ) : (
-                    <RadioGroup row value={scheduleMode} onChange={(e) => setScheduleMode(e.target.value)}>
-                      <FormControlLabel value="NOW" control={<Radio size="small" />} label="Abhi" />
-                      <FormControlLabel value="LATER" control={<Radio size="small" />} label="Schedule karein" />
-                    </RadioGroup>
                   )}
+
+                  <Stack direction="row" spacing={1}>
+                    <Button
+                      type="button"
+                      size="small"
+                      fullWidth
+                      disabled={mustSchedule}
+                      variant={!isScheduledOrder ? 'contained' : 'outlined'}
+                      onClick={() => setScheduleMode('NOW')}
+                      sx={{
+                        borderRadius: 2,
+                        fontWeight: 700,
+                        textTransform: 'none',
+                        bgcolor: !isScheduledOrder ? CHAI_THEME.primary : undefined,
+                        borderColor: CHAI_THEME.border,
+                        color: !isScheduledOrder ? '#FFF' : CHAI_THEME.ink,
+                      }}
+                    >
+                      {mustSchedule ? 'Abhi (Closed)' : 'Abhi (Immediate)'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="small"
+                      fullWidth
+                      variant={isScheduledOrder ? 'contained' : 'outlined'}
+                      startIcon={<Schedule />}
+                      onClick={() => setScheduleMode('LATER')}
+                      sx={{
+                        borderRadius: 2,
+                        fontWeight: 700,
+                        textTransform: 'none',
+                        bgcolor: isScheduledOrder ? '#B45309' : undefined,
+                        borderColor: CHAI_THEME.border,
+                        color: isScheduledOrder ? '#FFF' : CHAI_THEME.ink,
+                      }}
+                    >
+                      Schedule Karein
+                    </Button>
+                  </Stack>
+
                   {isScheduledOrder && (
                     <TextField
                       select
@@ -2574,7 +2955,7 @@ export default function CustomerStorefront() {
             variant="contained"
             disabled={placingOrder || (isScheduledOrder && !scheduledSlot)}
             sx={{
-              bgcolor: CHAI_THEME.primary,
+              bgcolor: isScheduledOrder ? '#B45309' : CHAI_THEME.primary,
               fontWeight: 800,
               borderRadius: 2,
               '&:hover': { bgcolor: CHAI_THEME.primaryHover },
@@ -2716,4 +3097,3 @@ export default function CustomerStorefront() {
     </Box>
   );
 }
-
